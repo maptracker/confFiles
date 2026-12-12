@@ -10,17 +10,30 @@
 // @match         https://www.reddit.com/user/*
 // @match         https://www.reddit.com/r/*
 // @match         https://www.reddit.com/
+// @match         https://www.reddit.com/login/*
 // @match         https://old.reddit.com/*
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*/comments/*
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/comments/*
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/user/*
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/r/*
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/
+// @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.1.12
+// @version       1.2.0
 // @grant         none
 // ==/UserScript==
+
+/* General Goals
+
+* Browse reddit without an account, and on both Tor and "open web"
+* Remove annoying/unused elements
+* Have web pages honor core browser behavior (eg I want Ctrl-mouse wheel to zoom,
+  and not require a web widget to do that, or be blocked by some on-page style or script)
+* Simplify layout (eg the `old.reddit.com` framework, now blocked behind login)
+* Minimize gratitous page whitespace
+
+*/
 
 // Redirect to old version of Reddit if needed
 // useOld(); // Summer 2026 Reddit is killing Old Reddit
@@ -43,14 +56,16 @@ console.log("TEST");
 logX("-- Reddit Comment Highlighter --");
 
 // Start the cascade looking to configure New Reddit
-let infoDiv, newSpace, contentDiv, commentDiv;
+let infoDiv, newSpace, contentDiv, commentDiv, moreDiv;
 // Lookup to help rebuild comment hierarchy
 const comLookup = {};
 
-// Create the top-level space which will hold relocated content
-makeNewSpace();
+// sessionStorage key counting automatic retries from login or humanity walls
+const wallRetryKey = "redditCommentsWallRetries";
+const wallRetryMax = 10;
 
-setTimeout(modifyDoc, 3000);
+// Create the top-level space which will hold relocated content
+if (identifyContext() !== "wall") setTimeout(modifyDoc, 3000);
 
 function modifyDoc() {
   doubleNext();
@@ -78,14 +93,164 @@ function doubleNext() {
   }
 }
 
-function makeNewSpace() {
-  const loc = window.location.href;
-  const isComment = new RegExp("\/comments\/");
-  const domain = window.location.hostname;
-  const isNew = new RegExp("^www\.");
-  // Logic that is initiated below is only for New Reddit, and comment pages
-  if (!isComment.test(loc) || !isNew.test(domain)) return null;
+/**
+ * Works out what kind of page this is and starts the matching handler.
+ * @return {?string} "wall" (login or humanity check), "post", or null for
+ *     pages handled only by modifyDoc().
+ */
+function identifyContext() {
+  if (/^\/login\/?/.test(window.location.pathname)) {
+    handleLoginPage();
+    return "wall";
+  }
+  if (/Prove your humanity/i.test(document.title)) {
+    handleHumanityPage();
+    return "wall";
+  }
+  // Any other page means a previous wall (if any) was got past
+  sessionStorage.removeItem(wallRetryKey);
 
+  const loc = window.location.href;
+  const domain = window.location.hostname;
+  const isComment = new RegExp("\/comments\/");
+  const isNew = new RegExp("^www\.");
+  if (isComment.test(loc) && isNew.test(domain)) {
+    // New Reddit comment page
+    makeNewSpace();
+    // Start waiting for content to appear
+    relocateMetadata();
+    return "post";
+  }
+  // Does not look like this page has content we're prepared to deal with
+  return null;
+}
+
+/**
+ * Reads the page the login wall interrupted, from the `dest` parameter.
+ * @return {?string} The destination URL, or null if missing, not on Reddit,
+ *     or itself a login page.
+ */
+function loginDestination() {
+  const raw = new URLSearchParams(window.location.search).get("dest");
+  if (!raw) return null;
+  let url;
+  try {
+    url = new URL(raw, window.location.origin);
+  } catch (e) {
+    return null;
+  }
+  const host = url.hostname;
+  const onReddit =
+    host === window.location.hostname || /(^|\.)reddit\.com$/.test(host);
+  if (!onReddit || /^\/login/.test(url.pathname)) return null;
+  return url.href;
+}
+
+/**
+ * Handles the "Log in to continue" wall, which moves to /login/ and names
+ * the interrupted page in its `dest` parameter.
+ */
+function handleLoginPage() {
+  const dest = loginDestination();
+  if (!dest) {
+    logX("[x] Reddit Comments - Login page without a usable destination");
+    return;
+  }
+  showContinueBox(dest, "---", "faceplate-form#login");
+}
+
+/**
+ * Handles the "Prove your humanity" wall, which is served at the requested
+ * URL itself, so a reload is all that is needed. The reCAPTCHA is left
+ * visible, so it can still be solved by hand.
+ */
+function handleHumanityPage() {
+  showContinueBox(window.location.href, "+++", null);
+}
+
+/**
+ * Shows a box linking to the interrupted page, and retries that page every
+ * 5-15 seconds, up to wallRetryMax times per tab.
+ * @param {string} dest The page to go to.
+ * @param {string} tabTitle Replacement page title, to spot the tab.
+ * @param {?string} hideSelector CSS selector for wall elements to hide.
+ */
+function showContinueBox(dest, tabTitle, hideSelector) {
+  document.title = tabTitle;
+  const style = document.createElement("style");
+  // pointer-events and the event handling below keep the whole box
+  // clickable even if Reddit's page tries to block or capture clicks
+  style.textContent = `
+    #continueLink {
+      position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+      z-index: 2147483647; display: block; text-align: center;
+      padding: 12px 24px; border: 2px solid black; border-radius: 6px;
+      background: cyan; color: black; text-decoration: none;
+      font-size: 1.2em; cursor: pointer; pointer-events: auto !important;
+    }
+    #continueLink:hover { background: yellow; }
+    #continueLink * { pointer-events: none !important; }
+    #continueLink .continueTitle { font-size: 1.5em; font-weight: bold; }
+    #continueLink .continueNote { font-size: 0.8em; font-style: italic; }
+  `;
+  if (hideSelector) {
+    style.textContent += `${hideSelector} { display: none !important; }`;
+  }
+  document.head.appendChild(style);
+
+  // The whole box is one link, so clicking anywhere on it works
+  const link = document.createElement("a");
+  link.id = "continueLink";
+  link.href = dest;
+  const title = document.createElement("div");
+  title.className = "continueTitle";
+  title.innerText = "Continue to page";
+  const target = document.createElement("div");
+  target.innerText = dest;
+  const note = document.createElement("div");
+  note.className = "continueNote";
+  link.append(title, target, note);
+  document.body.appendChild(link);
+  // Navigate ourselves, so Reddit's own click handling can't intercept a
+  // plain left click. Other clicks (eg middle-click) keep normal behavior.
+  link.addEventListener("click", (e) => {
+    if (e.button !== 0 || e.ctrlKey || e.shiftKey || e.metaKey) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    goToPage(dest);
+  });
+
+  const tries = Number(sessionStorage.getItem(wallRetryKey)) || 0;
+  if (tries >= wallRetryMax) {
+    note.innerText = `Stopped after ${wallRetryMax} automatic retries`;
+    logX("[x] Reddit Comments - Automatic retries exhausted");
+    return;
+  }
+  const delay = 5000 + Math.random() * 10000;
+  note.innerText =
+    `Automatic retry ${tries + 1} of ${wallRetryMax} in ` +
+    Math.round(delay / 1000) +
+    " seconds";
+  setTimeout(() => {
+    sessionStorage.setItem(wallRetryKey, String(tries + 1));
+    goToPage(dest);
+  }, delay);
+}
+
+/**
+ * Loads a page, reloading if it is the current one (assigning the same URL
+ * would not reload a page whose URL has a #fragment).
+ * @param {string} dest The page to load.
+ */
+function goToPage(dest) {
+  if (dest === window.location.href) {
+    window.location.reload();
+  } else {
+    window.location.href = dest;
+  }
+}
+
+function makeNewSpace() {
   setStyles();
   newSpace = document.createElement("div");
   newSpace.id = "newSpace";
@@ -94,8 +259,6 @@ function makeNewSpace() {
   infoDiv.id = "infoDiv";
   newSpace.appendChild(infoDiv);
   logX("[0] Reddit Comments II - Created " + infoDiv.id);
-  // Start waiting for content to appear
-  relocateMetadata();
 }
 
 function relocateMetadata() {
@@ -126,6 +289,14 @@ function relocateMetadata() {
     return false;
   }
 
+  // Check this before moving anything, so a retry finds everything in place
+  const info = document.getElementById("pdp-credit-bar");
+  if (!info) {
+    logX("[.] Reddit Comments - Awaiting pdp-credit-bar");
+    setTimeout(relocateMetadata, 1000);
+    return false;
+  }
+
   opAuthor = post.getAttribute("author");
   logX("[1] Reddit Comments II - Metadata found. Author: " + opAuthor);
   // The topBar is a table holding simplified information about this page
@@ -133,14 +304,10 @@ function relocateMetadata() {
   // Upvotes
   const nums = acts.getElementsByTagName("faceplate-number");
   const numTD = document.createElement("td");
-  if (nums.length == 0) {
-    nums.push("?");
-  } else {
-    const pts = nums[0].getAttribute("number");
-    const ptInfo = scoreToStyle(pts);
-    applyStyle(ptInfo.style, numTD);
-  }
-  numTD.appendChild(nums[0]);
+  let pts = post.getAttribute("score");
+  if (nums.length > 0) pts = nums[0].getAttribute("number");
+  applyStyle(scoreToStyle(pts).style, numTD);
+  numTD.appendChild(firstOrText(nums, pts || "?"));
   topBar.push(numTD);
 
   // Upvote ratio
@@ -152,33 +319,23 @@ function relocateMetadata() {
     uprTD.title = "Upvote Ratio";
   }
 
-  const info = document.getElementById("pdp-credit-bar");
-  if (!info) {
-    // If the author isn't available try again after a second
-    // logX("[x] Reddit Comments - Failed to find shreddit-post");
-    setTimeout(relocateMetadata, 1000);
-    return false;
-  }
   // Author
   const auths = info.getElementsByClassName("author-name");
-  if (auths.length == 0) auths.push("Unknown Author");
   const authTD = document.createElement("td");
-  authTD.appendChild(auths[0]);
+  authTD.appendChild(firstOrText(auths, opAuthor || "Unknown Author"));
   topBar.push(authTD);
-  logX("[1] Reddit Comments II - Metadata +Author");
+  logX("[1] Reddit Comments II - Metadata + Author");
 
   // Date
   const times = info.getElementsByTagName("faceplate-timeago");
-  if (times.length == 0) times.push("Unknown Date");
   const timeTD = document.createElement("td");
-  timeTD.appendChild(times[0]);
+  timeTD.appendChild(firstOrText(times, "Unknown Date"));
   topBar.push(timeTD);
 
   // Subreddit
   const sred = info.getElementsByTagName("faceplate-hovercard");
-  if (sred.length == 0) sred.push("Unknown Subredit");
   const sredTD = document.createElement("td");
-  sredTD.appendChild(sred[0]);
+  sredTD.appendChild(firstOrText(sred, "Unknown Subreddit"));
   topBar.push(sredTD);
 
   if (topBar.length > 0) {
@@ -201,6 +358,16 @@ function relocateMetadata() {
   relocateTitle();
 }
 
+/**
+ * Picks the first element of a list, or makes a text node if it is empty.
+ * @param {!HTMLCollection|!NodeList} list Candidate elements.
+ * @param {string} fallback Text to use when the list is empty.
+ * @return {!Node} A node ready to append.
+ */
+function firstOrText(list, fallback) {
+  return list.length > 0 ? list[0] : document.createTextNode(fallback);
+}
+
 function relocateTitle() {
   const post = document.querySelector("shreddit-post");
   const h1s = post.querySelectorAll("h1");
@@ -212,7 +379,7 @@ function relocateTitle() {
       return false;
     }
   }
-  infoDiv.appendChild(h1s[0]);
+  if (h1s.length > 0) infoDiv.appendChild(h1s[0]);
   relocatePostContent();
 }
 
@@ -224,83 +391,132 @@ function relocatePostContent() {
   searchForContent();
 }
 
+/**
+ * Moves the post's main content into contentDiv, retrying each second until
+ * it appears, then finishes the page with finalizeContentRelocation().
+ * That runs exactly once, here; the relocate* helpers never call it.
+ */
 function searchForContent() {
   const post = document.querySelector("shreddit-post");
-  // Can we use post-type to better find content? TODO
   const type = post.getAttribute("post-type");
-
-  const oneimg = document.getElementById("post-image");
-  if (oneimg) {
-    // The post has a single image
-    relocateSingleImage(oneimg);
+  // Use Reddit's declared post type first; probe for elements if that fails
+  let found = relocateByType(post, type);
+  if (!found) found = probeForContent(post);
+  if (found === true) {
     finalizeContentRelocation();
-    return true;
-  }
-  const gcs = post.querySelector("gallery-carousel");
-  if (gcs) {
-    // Image gallery of 2+ images
-    relocateGallery(gcs);
-    finalizeContentRelocation();
-    return true;
-  }
-
-  const player = post.querySelector("shreddit-player");
-  if (player) {
-    // Video is primary content
-    if (relocateVideo(player)) {
-      finalizeContentRelocation();
-      return true;
-    } else {
-      setTimeout(searchForContent, 1000);
-      return false;
-    }
-  }
-
-  const lightbox = post.querySelector('[source="post_lightbox"]');
-  if (lightbox) {
-    if (relocateLightbox(lightbox)) {
-      finalizeContentRelocation();
-      return true;
-    }
-  }
-
-  const embed = post.querySelector("shreddit-embed");
-  if (embed) {
-    if (relocateEmbeded(embed)) {
-      finalizeContentRelocation();
-      return true;
-    } else {
-      setTimeout(searchForContent, 1000);
-      return false;
-    }
-  }
-  const media = post.querySelector('[slot="post-media-container"]');
-  if (media) {
-    relocateAsIs(media);
-    return true;
-  }
-
-  if (relocatePostText()) {
-    /* This may end up causing problems with asynchronous loading of 
-	   content. For text-only posts, this is all there will be. But other 
-	   post types may evaluate true here, but fail to move over the 
-	   'primary' content
-	*/
-    clearPost();
-    relocateComments();
     return true;
   }
   // Couldn't find anything (or I haven't coded other option yet)
   if (contentSearchCount++ > 20) {
     // Some posts don't seem to have content? Only a title?
     // After 20 seconds give up and start managing rest of content
-    logX("[3] Reddit Comments II - ?? Couldn't find any other content");
+    logX("[3] Reddit Comments II - ?? Couldn't find content for: " + type);
     finalizeContentRelocation();
     return true;
   }
-
   // Try again in a second
   setTimeout(searchForContent, 1000);
+  return false;
+}
+
+/**
+ * Relocates content for the post types seen so far, using the shreddit-post
+ * `post-type` attribute.
+ * @param {!Element} post The shreddit-post element.
+ * @param {?string} type The post-type attribute value.
+ * @return {boolean} True if the primary content was handled.
+ */
+function relocateByType(post, type) {
+  logX("[3] Reddit Comments II - Post type: " + type);
+  switch (type) {
+    case "text":
+      // finalizeContentRelocation() moves the text body itself
+      return !!post.querySelector("shreddit-post-text-body");
+    case "video": {
+      const player = post.querySelector("shreddit-player");
+      return !!player && relocatePackagedVideo(player);
+    }
+    case "link":
+      return relocateLink(post);
+    default:
+      // "image" and "gallery" are handled well by probeForContent()
+      return false;
+  }
+}
+
+/**
+ * Looks for known content elements, for post types relocateByType() does
+ * not cover or could not handle.
+ * @param {!Element} post The shreddit-post element.
+ * @return {boolean|string} True if handled, "wait" if content is still
+ *     loading, false if nothing recognizable was found.
+ */
+function probeForContent(post) {
+  const oneimg = document.getElementById("post-image");
+  if (oneimg) {
+    // The post has a single image
+    relocateSingleImage(oneimg);
+    return true;
+  }
+  const gcs = post.querySelector("gallery-carousel");
+  if (gcs) {
+    // Image gallery of 2+ images
+    return relocateGallery(gcs);
+  }
+  const player = post.querySelector("shreddit-player");
+  if (player) {
+    // Video is primary content
+    return relocateVideo(player) || "wait";
+  }
+  const lightbox = post.querySelector('[source="post_lightbox"]');
+  if (lightbox && relocateLightbox(lightbox)) return true;
+
+  const embed = post.querySelector("shreddit-embed");
+  if (embed) return relocateEmbeded(embed) || "wait";
+
+  const media = post.querySelector('[slot="post-media-container"]');
+  if (media) return relocateAsIs(media);
+
+  // Text-only posts: finalizeContentRelocation() moves the text
+  if (post.querySelector("shreddit-post-text-body")) return true;
+  return false;
+}
+
+/**
+ * Removes common tracking parameters from an outside link.
+ * @param {string} href The URL to clean.
+ * @return {string} The URL without tracking parameters.
+ */
+function cleanUrl(href) {
+  try {
+    const url = new URL(href);
+    const tracking = /^(utm_.*|s_campaign|fbclid|gclid|mc_cid|mc_eid)$/;
+    for (const key of [...url.searchParams.keys()]) {
+      if (tracking.test(key)) url.searchParams.delete(key);
+    }
+    return url.href;
+  } catch (e) {
+    return href;
+  }
+}
+
+/**
+ * Shows a link post: its thumbnail (linked to the article) if there is one,
+ * otherwise just the cleaned article link.
+ * @param {!Element} post The shreddit-post element.
+ * @return {boolean} True if handled.
+ */
+function relocateLink(post) {
+  const img = document.getElementById("post-image");
+  if (img && relocateSingleImage(img)) return true;
+  const href = post.getAttribute("content-href");
+  if (!href) return false;
+  const a = document.createElement("a");
+  a.href = cleanUrl(href);
+  a.innerText = a.href;
+  contentDiv.appendChild(a);
+  contentDiv.appendChild(document.createElement("br"));
+  return true;
 }
 
 function finalizeContentRelocation() {
@@ -342,13 +558,13 @@ function relocateGallery(gc) {
   range.min = "200";
   range.max = "600";
   range.step = "50";
-  range.value = "50";
+  range.value = "200";
   range.addEventListener("input", () => {
     resizeTiles(Number(range.value));
   });
   contentDiv.appendChild(range);
   // The gallery container
-  div = document.createElement("div");
+  const div = document.createElement("div");
   div.id = "newGallery";
   contentDiv.appendChild(div);
   // Each individual picture
@@ -373,7 +589,6 @@ function relocateGallery(gc) {
     imgA.appendChild(image);
     //tile.appendChild(image);
   }
-  finalizeContentRelocation();
   return true;
 }
 
@@ -381,7 +596,6 @@ function relocateAsIs(el) {
   // Just move the object as it is
   logX("[3] Reddit Comments II - Fixed content in " + el.tagName);
   contentDiv.appendChild(el);
-  finalizeContentRelocation();
   return true;
 }
 
@@ -394,7 +608,6 @@ function relocateEmbeded(embed) {
     return false;
   }
   contentDiv.appendChild(iframe);
-  finalizeContentRelocation();
   return true;
 }
 
@@ -429,20 +642,61 @@ function relocateVideo(player) {
     vid.style.setProperty("display", "block", "important");
   } else {
     logX("[3] Reddit Comments II - Content type: Video");
-    pDiv.className = "vidDiv";
     // Relocating the original video didn't work at all
     // We'll make a new, clean video tag and just move the source over
-    const newVid = document.createElement("video");
-    newVid.controls = "controls";
-    newVid.muted = "muted";
-    newVid.preload = "auto";
-    newVid.width = 640;
-    pDiv.appendChild(newVid);
-    const vidSrc = document.createElement("source");
-    vidSrc.src = src;
-    newVid.appendChild(vidSrc);
+    pDiv.appendChild(makeVideoTag(src, null));
   }
-  finalizeContentRelocation();
+  return true;
+}
+
+/**
+ * Builds a plain video element.
+ * @param {string} src The video file URL.
+ * @param {?string} poster Optional preview image URL.
+ * @return {!HTMLVideoElement} The new video element.
+ */
+function makeVideoTag(src, poster) {
+  const newVid = document.createElement("video");
+  newVid.controls = true;
+  newVid.muted = true;
+  newVid.preload = "auto";
+  newVid.width = 640;
+  if (poster) newVid.poster = poster;
+  const vidSrc = document.createElement("source");
+  vidSrc.src = src;
+  newVid.appendChild(vidSrc);
+  return newVid;
+}
+
+/**
+ * Shows a Reddit-hosted video as a plain video tag, using the MP4 files
+ * listed in the player's `packaged-media-json` attribute. This works
+ * without waiting for the player's shadow root.
+ * @param {!Element} player The shreddit-player element.
+ * @return {boolean} True if a video was added.
+ */
+function relocatePackagedVideo(player) {
+  const json = player.getAttribute("packaged-media-json");
+  if (!json) return false;
+  let perms;
+  try {
+    perms = JSON.parse(json).playbackMp4s.permutations;
+  } catch (e) {
+    logX("[x] Reddit Comments II - Unreadable packaged-media-json");
+    return false;
+  }
+  if (!perms || perms.length === 0) return false;
+  // Pick the highest resolution
+  const best = perms.reduce((a, b) =>
+    b.source.dimensions.height > a.source.dimensions.height ? b : a
+  );
+  logX("[3] Reddit Comments II - Content type: Packaged video");
+  const pDiv = document.createElement("div");
+  pDiv.className = "vidDiv";
+  contentDiv.appendChild(pDiv);
+  pDiv.appendChild(
+    makeVideoTag(best.source.url, player.getAttribute("poster"))
+  );
   return true;
 }
 
@@ -450,7 +704,6 @@ function relocateLightbox(lightbox) {
   if (!lightbox) return false;
   logX("[3] Reddit Comments II - Content type: Basic Lightbox");
   contentDiv.appendChild(lightbox);
-  finalizeContentRelocation();
   return true;
 }
 
@@ -485,7 +738,7 @@ function relocateSingleImage(img) {
   const par = img.parentNode;
   if (par.tagName == "A") {
     logX("[+] Found associated link: " + par);
-    const href = par.href;
+    const href = par.href ? cleanUrl(par.href) : "";
     if (href && !/reddit/.test(href)) {
       // Make a new anchor to strip any sillyness from original link
       logX("[+] Including hyperlink: " + href);
@@ -506,7 +759,6 @@ function relocateSingleImage(img) {
   newImg.style.maxWidth = "600px";
   newImg.style.maxHeight = "600px";
   imgA.appendChild(newImg);
-  finalizeContentRelocation();
   return true;
 }
 
@@ -556,7 +808,29 @@ function relocateComments() {
   const rangeNote = document.createElement("span");
   rangeNote.className = "rangeNote";
   commentDiv.appendChild(rangeNote);
-  scanComments();
+  // Holds Reddit's "load more comments" element below our comments.
+  // Comments it loads arrive here and are picked up immediately.
+  moreDiv = document.createElement("div");
+  moreDiv.id = "moreDiv";
+  contentDiv.appendChild(moreDiv);
+  new MutationObserver(scanComments).observe(moreDiv, {
+    childList: true,
+    subtree: true
+  });
+  pollComments();
+}
+
+/**
+ * Scans for new comments once a second. Only this function schedules
+ * itself; scanComments() is a single pass that is safe to call any time.
+ */
+function pollComments() {
+  if (!document.querySelector("shreddit-comment-tree")) {
+    logX("[.] Reddit Comments - Awaiting shreddit-comment-tree");
+  } else {
+    scanComments();
+  }
+  setTimeout(pollComments, 1000);
 }
 
 function filterComments() {
@@ -581,28 +855,34 @@ function filterComments() {
   return cutoff;
 }
 
+/**
+ * One pass over the page: relocates any comments not yet handled, keeps
+ * Reddit's "load more comments" element visible, and hides Reddit's app.
+ */
 function scanComments() {
-  const tree = document.querySelector("shreddit-comment-tree");
-  if (!tree) {
-    // If the title isn't available try again after a second
-    logX("[.] Reddit Comments - Awaiting shreddit-comment-tree");
-    setTimeout(relocateComments, 1000);
-    return false;
-  }
-  const coms = tree.querySelectorAll("shreddit-comment");
+  // Search the whole document, not just the comment tree: comments loaded
+  // by the "more" element arrive inside moreDiv
+  const found = document.querySelectorAll("shreddit-comment");
   let moved = 0;
-  coms.forEach(function (com) {
+  found.forEach(function (com) {
     if (moveOneComment(com)) moved++;
   });
-  // prettier-ignore
-  logX("[+] Reddit Comments - Relocated " + moved + 
-       ' of ' + coms.length + " comments");
-  // Comments are being dynamically loaded, keep checking for new ones
-  if (moved > 0) filterComments();
+  if (moved > 0) {
+    // prettier-ignore
+    logX("[+] Reddit Comments - Relocated " + moved +
+         " of " + found.length + " comments");
+    filterComments();
+  }
+  // Reddit loads the next batch of comments when this element scrolls into
+  // view, which never happens while the app is hidden. Show it below ours.
+  const more = document.getElementById("top-level-more-comments-partial");
+  if (more && moreDiv && !moreDiv.contains(more)) {
+    logX("[+] Reddit Comments - Moved 'more comments' loader into view");
+    moreDiv.appendChild(more);
+  }
   // The comment block keeps popping back. So we'll hide the whole app at this point
   const app = document.querySelector("shreddit-app");
-  app.style.display = "none";
-  setTimeout(scanComments, 1000);
+  if (app) app.style.display = "none";
   // Remove warning about recaptcha
   const allDivs = document.body.querySelectorAll(":scope > div");
   if (allDivs.length > 0) {
@@ -1115,7 +1395,7 @@ function torSwap() {
     if (tm.length == 0) return;
     tm = tm[0];
   }
-  but = document.createElement("a");
+  const but = document.createElement("a");
   var loc = document.location.href;
   var notTor = "//old.reddit.com";
   var isTor =

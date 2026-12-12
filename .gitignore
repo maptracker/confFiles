@@ -68,3 +68,9 @@ NewEgg_Filter.db
 
 ## npm dependencies (prettier, for UserScript formatting)
 node_modules/
+
+## Private local notes for Claude (never commit)
+CLAUDE.local.md
+
+## Saved Reddit pages for script development (third-party content)
+scratch/
