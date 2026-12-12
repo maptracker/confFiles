@@ -10,6 +10,7 @@
 // @match         https://www.reddit.com/user/*
 // @match         https://www.reddit.com/r/*
 // @match         https://www.reddit.com/
+// @match         https://www.reddit.com/?*
 // @match         https://www.reddit.com/login/*
 // @match         https://old.reddit.com/*
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*/comments/*
@@ -17,10 +18,11 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/user/*
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/r/*
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/
+// @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/?*
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.2.0
+// @version       1.3
 // @grant         none
 // ==/UserScript==
 
@@ -66,8 +68,10 @@ const doneComs = new WeakSet();
 // Post types relocateByType() and probeForContent() know how to show
 const knownPostTypes = ["text", "image", "gallery", "video", "link"];
 
-// True while a scanComments() pass is waiting to run
-let scanPending = false;
+// Rescans the comments shortly after the page changes: a burst of changes
+// costs one pass. The changes a pass makes itself trigger one more pass,
+// which finds nothing new and changes nothing.
+const scheduleScan = batchCalls(scanComments, 200);
 
 // sessionStorage key counting automatic retries from login or humanity walls
 const wallRetryKey = "redditCommentsWallRetries";
@@ -100,8 +104,8 @@ function doubleNext() {
 
 /**
  * Works out what kind of page this is and starts the matching handler.
- * @return {?string} "wall" (login or humanity check), "post", or null for
- *     pages handled only by modifyDoc().
+ * @return {?string} "wall" (login or humanity check), "post", "feed" (the
+ *     front page), or null for pages handled only by modifyDoc().
  */
 function identifyContext() {
   if (/^\/login\/?/.test(window.location.pathname)) {
@@ -123,6 +127,16 @@ function identifyContext() {
     // Start waiting for content to appear
     relocateMetadata();
     return "post";
+  }
+  if (
+    isNew &&
+    /^\/(r\/popular(\/[a-z]+)?\/?)?$/.test(window.location.pathname)
+  ) {
+    // Front page ("/", or "/r/popular/<sort>/" once a sort is picked).
+    // Started from a timeout so that every top-level declaration of this
+    // script is initialized first.
+    setTimeout(startLedger, 0);
+    return "feed";
   }
   // Does not look like this page has content we're prepared to deal with
   return null;
@@ -827,17 +841,22 @@ function relocateComments() {
 }
 
 /**
- * Runs scanComments() shortly, once for any number of calls in between, so
- * a burst of page changes costs one pass. The changes a pass makes itself
- * trigger one more pass, which finds nothing new and changes nothing.
+ * Wraps a function so that any number of calls within a short time run it
+ * once, at the end of that time.
+ * @param {function()} fn The function to run.
+ * @param {number} ms How long to wait, in milliseconds.
+ * @return {function()} Call this to schedule a run.
  */
-function scheduleScan() {
-  if (scanPending) return;
-  scanPending = true;
-  setTimeout(() => {
-    scanPending = false;
-    scanComments();
-  }, 200);
+function batchCalls(fn, ms) {
+  let pending = false;
+  return () => {
+    if (pending) return;
+    pending = true;
+    setTimeout(() => {
+      pending = false;
+      fn();
+    }, ms);
+  };
 }
 
 function filterComments() {
@@ -1018,6 +1037,901 @@ function markDone(com) {
   com.style.display = "none";
 }
 
+/* -------------------------------------------------------------------
+ * Front page ledger
+ * Shows the New layout front page as a table-like list, one row per post,
+ * in both of Reddit's views (Card and Compact). Reddit's feed stays in the
+ * page with its posts hidden, so its loader sits just below the last row
+ * and still fetches more posts when scrolled into view.
+ * -------------------------------------------------------------------
+ */
+
+// Post IDs that already have a row. Reddit sometimes adds a post it has
+// already shown to the feed again.
+const ledgerIds = new Set();
+// shreddit-post elements already looked at
+const donePosts = new WeakSet();
+// Active filters: hide posts older than `age` (a fraction of the age scale)
+// and posts with an upvote ratio below `up`
+const ledgerFilters = { age: Infinity, up: -Infinity };
+// Column sort, once a header is clicked: row dataset key, and 1 or -1
+const ledgerSort = { key: null, dir: 1 };
+// Columns sorted as text rather than numbers
+const ledgerTextKeys = ["sortTitle", "sortSub", "sortAuthor"];
+// Hours spanned by the age colors: the Top time range (see feedAgeHours)
+let ledgerAgeHours = 24;
+// Hours in each Top time range, from the "t" URL parameter
+const topRangeHours = {
+  hour: 1,
+  day: 24,
+  week: 24 * 7,
+  month: 24 * 30,
+  year: 24 * 365,
+  all: 24 * 365
+};
+// Upvote ratio at the far (yellow) end of the Up% colors
+const upMin = 0.7;
+// Up% colors: the score tier colors purple, lime and yellow
+const upColors = [
+  [128, 0, 128],
+  [0, 255, 0],
+  [255, 255, 0]
+];
+// Row height slider: from very dense to tall enough to see thumbnails well
+const rowHeightKey = "redditLedgerRowHeight";
+const rowHeightRange = { min: 34, max: 124, step: 2, value: 62 };
+// Sort orders for the front page, if Reddit's own sort menu isn't found
+const feedSorts = ["best", "hot", "new", "top", "rising"];
+// The ledger's parts, once built
+const ledger = { root: null, bar: null, hdr: null, rows: null };
+const scheduleFeedScan = batchCalls(scanFeed, 200);
+
+/** Waits for Reddit's feed, then builds the ledger and keeps it filled. */
+function startLedger() {
+  const feed = document.querySelector("shreddit-feed");
+  if (!feed) return retryLater(startLedger, "shreddit-feed");
+  if (!feed.querySelector("shreddit-post")) {
+    return retryLater(startLedger, "feed posts");
+  }
+  ledgerAgeHours = feedAgeHours();
+  logX(`[1] Reddit Comments - Building ledger, age scale ${ledgerAgeHours}h`);
+  // Hide Reddit's posts and add our rows in one go, so the feed's loader
+  // never shows at the top of the page and loads posts too early
+  setLedgerStyles();
+  buildLedger();
+  scanFeed();
+  // New posts arrive as Reddit's loader fetches them
+  new MutationObserver(scheduleFeedScan).observe(document.body, {
+    childList: true,
+    subtree: true
+  });
+  return true;
+}
+
+/**
+ * Hours spanned by the age colors: the Top time range from the "t" URL
+ * parameter. Other sorts have none, and Top defaults to a day, so 24.
+ * @return {number} The hours.
+ */
+function feedAgeHours() {
+  const range = new URLSearchParams(window.location.search).get("t") || "";
+  return topRangeHours[range.toLowerCase()] || topRangeHours.day;
+}
+
+/** Builds the (empty) ledger at the top of the page. */
+function buildLedger() {
+  ledger.root = document.createElement("div");
+  ledger.root.id = "ldgRoot";
+  ledger.bar = buildLedgerBar();
+  ledger.hdr = buildLedgerHeader();
+  ledger.rows = document.createElement("div");
+  ledger.rows.id = "ldgRows";
+  ledger.root.append(ledger.bar, ledger.hdr, ledger.rows);
+  document.body.insertBefore(ledger.root, document.body.firstChild);
+  setRowHeight(savedRowHeight());
+  placeLedgerHeader();
+  window.addEventListener("resize", placeLedgerHeader);
+}
+
+/** Keeps the sticky column header just below the (sticky) control bar. */
+function placeLedgerHeader() {
+  ledger.hdr.style.top = ledger.bar.offsetHeight + "px";
+}
+
+/**
+ * Builds the control bar: age and Up% filters, row height, post count,
+ * reset button, and Tor button.
+ * @return {!HTMLDivElement} The bar.
+ */
+function buildLedgerBar() {
+  const bar = document.createElement("div");
+  bar.id = "ldgBar";
+  const name = document.createElement("span");
+  name.className = "ldgName";
+  name.textContent = "Front page";
+
+  const ageLegend = makeLegend(
+    "now",
+    (frac) => gradStyle(frac),
+    fmtAge(ledgerAgeHours) + "+",
+    (frac) => `Hide posts older than ${fmtAge(frac * ledgerAgeHours)}`,
+    (frac) => {
+      ledgerFilters.age = frac;
+      applyLedgerFilters();
+    }
+  );
+  const upLegend = makeLegend(
+    "Up% 100",
+    (frac) => gradStyle(frac, upColors),
+    `${Math.round(upMin * 100)}-`,
+    (frac) => `Hide posts below ${Math.round(100 * fracToRatio(frac))}% up`,
+    (frac) => {
+      if (frac === Infinity) {
+        ledgerFilters.up = -Infinity;
+      } else {
+        ledgerFilters.up = fracToRatio(frac);
+      }
+      applyLedgerFilters();
+    }
+  );
+
+  // Row height: a wedge-shaped slider, narrow on the left
+  const range = makeRange(rowHeightRange, setRowHeight);
+  range.id = "ldgHeight";
+  range.className = "ldgWedge";
+  range.value = savedRowHeight();
+  const height = document.createElement("span");
+  height.className = "ldgGroup";
+  height.title = "Row height";
+  height.append("\u2195", range);
+
+  const note = document.createElement("span");
+  note.id = "ldgNote";
+  const reset = document.createElement("button");
+  reset.id = "ldgReset";
+  reset.type = "button";
+  reset.textContent = "Reset filters";
+  reset.addEventListener("click", resetLedgerFilters);
+  const tor = makeTorButton();
+  tor.classList.add("ldgTor");
+
+  bar.append(name, buildSortSelect());
+  // Time range, only when sorted by Top
+  if (/\/top\/?$/.test(window.location.pathname)) {
+    bar.append(buildRangeSelect());
+  }
+  bar.append(ageLegend, upLegend, height);
+  bar.append(note, reset, tor);
+  return bar;
+}
+
+/**
+ * Builds a drop-down of Top's time ranges (hour to all). Picking one loads
+ * this page with that range in the "t" URL parameter, which also sets the
+ * age scale (see feedAgeHours).
+ * @return {!HTMLSelectElement} The drop-down.
+ */
+function buildRangeSelect() {
+  const url = new URL(window.location.href);
+  const current = (url.searchParams.get("t") || "day").toLowerCase();
+  const select = document.createElement("select");
+  select.id = "ldgRange";
+  select.className = "ldgSelect";
+  select.title = "Top posts of the past...";
+  for (const range of Object.keys(topRangeHours)) {
+    const opt = document.createElement("option");
+    opt.value = range;
+    opt.textContent = range[0].toUpperCase() + range.slice(1);
+    opt.selected = range === current;
+    select.appendChild(opt);
+  }
+  select.addEventListener("change", () => {
+    url.searchParams.set("t", select.value);
+    window.location.href = url.href;
+  });
+  return select;
+}
+
+/**
+ * Builds a drop-down of the feed's sort orders (Best, Hot, New...), taken
+ * from Reddit's own sort menu. Picking one loads that page.
+ * @return {!HTMLSelectElement} The drop-down.
+ */
+function buildSortSelect() {
+  let choices = [];
+  // The sort named in the address (eg /r/popular/top/), if any, decides
+  // which choice is shown as current
+  const pathSort = (window.location.pathname.match(/^\/r\/popular\/([a-z]+)/) ||
+    [])[1];
+  const menu = document.querySelector(
+    'shreddit-sort-dropdown[sort-event="feed-sort-change"]'
+  );
+  if (menu) {
+    for (const data of menu.querySelectorAll("data")) {
+      const a = data.querySelector("a[href]");
+      if (!a) continue;
+      let selected = !!data.querySelector("[rpl-selected]");
+      if (pathSort) selected = a.pathname.includes(`/${pathSort}`);
+      choices.push({ label: a.textContent.trim(), href: a.href, selected });
+    }
+  }
+  if (choices.length === 0) {
+    choices = feedSorts.map((sort) => ({
+      label: sort[0].toUpperCase() + sort.slice(1),
+      href: `/r/popular/${sort}/`,
+      selected: sort === pathSort
+    }));
+  }
+  const select = document.createElement("select");
+  select.id = "ldgSort";
+  select.className = "ldgSelect";
+  select.title = "Sort posts by";
+  for (const { label, href, selected } of choices) {
+    const opt = document.createElement("option");
+    opt.value = href;
+    opt.textContent = label;
+    opt.selected = selected;
+    select.appendChild(opt);
+  }
+  select.addEventListener("change", () => {
+    window.location.href = select.value;
+  });
+  return select;
+}
+
+/**
+ * Builds a clickable color strip used as a filter.
+ * @param {string} startText Label at the left end.
+ * @param {function(number): string} colorAt Color for a fraction (0-1).
+ * @param {string} endText Label at the right end; clicking it clears the
+ *     filter.
+ * @param {function(number): string} tipFor Hover text for a fraction.
+ * @param {function(number)} onPick Called with the clicked fraction, or with
+ *     Infinity when the end label is clicked.
+ * @return {!HTMLSpanElement} The strip, with its labels.
+ */
+function makeLegend(startText, colorAt, endText, tipFor, onPick) {
+  const legend = document.createElement("span");
+  legend.className = "ldgLegend";
+  const strip = document.createElement("span");
+  strip.className = "ldgStrip";
+  const mark = (seg) => {
+    for (const s of strip.children) s.classList.remove("ldgCut");
+    if (seg) seg.classList.add("ldgCut");
+  };
+  const segments = 24;
+  /* jshint loopfunc: true */
+  for (let j = 0; j <= segments; j++) {
+    const frac = j / segments;
+    const seg = document.createElement("span");
+    seg.style.backgroundColor = colorAt(frac);
+    seg.title = tipFor(frac);
+    seg.addEventListener("click", () => {
+      mark(seg);
+      onPick(frac);
+    });
+    strip.appendChild(seg);
+  }
+  const end = document.createElement("span");
+  end.className = "ldgEnd";
+  end.title = "Show all";
+  end.textContent = endText;
+  end.addEventListener("click", () => {
+    mark(null);
+    onPick(Infinity);
+  });
+  legend.append(startText, strip, end);
+  return legend;
+}
+
+/**
+ * Builds the column header; clicking a column sorts by it.
+ * @return {!HTMLDivElement} The header.
+ */
+function buildLedgerHeader() {
+  const hdr = document.createElement("div");
+  hdr.id = "ldgHdr";
+  const cols = [
+    ["Score", "score", "ldgR"],
+    ["Coms", "comments", "ldgR"],
+    ["Up%", "ratio", "ldgR"],
+    ["Age", "age", "ldgR"],
+    ["Subreddit", "sortSub", "ldgR"],
+    ["", null, ""],
+    ["Title", "sortTitle", ""],
+    ["Author", "sortAuthor", ""]
+  ];
+  /* jshint loopfunc: true */
+  for (const [label, key, cls] of cols) {
+    const col = document.createElement("div");
+    col.className = cls;
+    col.textContent = label;
+    if (key) {
+      col.title = "Sort";
+      col.addEventListener("click", () => sortLedger(key, true));
+    }
+    hdr.appendChild(col);
+  }
+  return hdr;
+}
+
+/**
+ * Adds a row for every post in the feed that doesn't have one yet.
+ */
+function scanFeed() {
+  let added = 0;
+  let repeats = 0;
+  for (const post of document.querySelectorAll("shreddit-feed shreddit-post")) {
+    if (donePosts.has(post)) continue;
+    donePosts.add(post);
+    const id = post.getAttribute("id") || post.getAttribute("permalink");
+    if (!id) continue;
+    if (ledgerIds.has(id)) {
+      repeats++;
+      continue;
+    }
+    ledgerIds.add(id);
+    ledger.rows.appendChild(buildLedgerRow(post));
+    added++;
+  }
+  if (repeats > 0) {
+    logX(`[-] Reddit Comments - Skipped ${repeats} posts already shown`);
+  }
+  if (added === 0) return;
+  logX(`[+] Reddit Comments - ${added} new rows, ${ledgerIds.size} in all`);
+  if (ledgerSort.key) sortLedger(ledgerSort.key, false);
+  applyLedgerFilters();
+}
+
+/**
+ * Builds the ledger row for one post. The row is a div carrying
+ * data-subreddit, data-author and data-domain, so the masking rules in
+ * Reddit.user.css can hide it.
+ * @param {!Element} post The shreddit-post element.
+ * @return {!HTMLDivElement} The row.
+ */
+function buildLedgerRow(post) {
+  const attr = (key) => post.getAttribute(key) || "";
+  const score = Number(attr("score")) || 0;
+  const coms = Number(attr("comment-count")) || 0;
+  // NaN if missing: then never hidden by the Up% filter
+  const ratio = parseFloat(attr("upvote-ratio"));
+  const hours = postAgeHours(attr("created-timestamp"));
+  const title = attr("post-title") || "(no title)";
+  const sub = attr("subreddit-name");
+  const author = attr("author");
+  const domain = attr("domain");
+  const comUrl = commentsUrl(attr("permalink"));
+
+  const row = document.createElement("div");
+  row.className = "ldgRow";
+  setDataAttr(row, "subreddit", sub);
+  setDataAttr(row, "author", author);
+  setDataAttr(row, "domain", domain);
+  Object.assign(row.dataset, {
+    score,
+    comments: coms,
+    ratio,
+    age: hours,
+    ageFrac: hours / ledgerAgeHours,
+    sortTitle: title.toLowerCase(),
+    sortSub: sub.toLowerCase(),
+    sortAuthor: author.toLowerCase()
+  });
+
+  // Score, comments, Up%, age
+  const comLink = makeLink(comUrl, fmtNum(coms));
+  comLink.title = `${coms.toLocaleString()} comments`;
+  let up = "?";
+  if (!isNaN(ratio)) up = String(Math.round(ratio * 100));
+  row.append(
+    ledgerCell(fmtNum(score), countStyle(score), `${score} points`),
+    ledgerCell(comLink, countStyle(coms)),
+    ledgerCell(up, upStyle(ratio), `${up}% upvoted`),
+    ledgerCell(fmtAge(hours), ageStyle(hours))
+  );
+
+  // Subreddit, next to the numbers so it is read along with them
+  const subLink = makeLink(`/r/${sub}+${sub}/`, `r/${sub}`);
+  subLink.className = "ldgSub";
+  const subCell = ledgerCell(subLink, null);
+  subCell.classList.add("ldgSubCell");
+  row.appendChild(subCell);
+
+  // Thumbnail, linked to the content
+  const thumb = makeLink(thumbTarget(post), "");
+  thumb.className = "ldgThumb";
+  const src = postThumbnail(post);
+  if (src) {
+    const img = document.createElement("img");
+    img.src = src;
+    img.alt = "";
+    img.loading = "lazy";
+    thumb.appendChild(img);
+  } else {
+    thumb.classList.add("ldgNoThumb");
+    thumb.textContent = postTypeLabel(attr("post-type"));
+  }
+  row.appendChild(thumb);
+
+  // Title, after a button for the outside site if there is one, so the
+  // article and the comments can each be opened
+  const titleCell = document.createElement("div");
+  titleCell.className = "ldgCell ldgTitle";
+  if (isExternalDomain(domain)) {
+    const ext = makeLink(cleanUrl(attr("content-href")), domain);
+    ext.textContent = domain.replace(/^www\./, "");
+    ext.className = "ldgExt";
+    ext.title = domain;
+    titleCell.appendChild(ext);
+  }
+  const titleLink = makeLink(comUrl, title);
+  titleLink.className = "ldgTitleLink";
+  titleLink.title = title;
+  titleCell.appendChild(titleLink);
+  if (post.hasAttribute("spoiler")) {
+    const tag = document.createElement("span");
+    tag.className = "ldgTag";
+    tag.textContent = "spoiler";
+    titleCell.appendChild(tag);
+  }
+  row.appendChild(titleCell);
+
+  // Author
+  const authLink = makeLink(`/user/${author}/`, author);
+  authLink.className = "ldgAuth";
+  row.appendChild(ledgerCell(authLink, null));
+  return row;
+}
+
+/**
+ * Builds one cell of a ledger row.
+ * @param {!Node|string} content What goes in the cell.
+ * @param {?Object} style Inline styles (eg colors), if any.
+ * @param {string=} title Optional hover text.
+ * @return {!HTMLDivElement} The cell.
+ */
+function ledgerCell(content, style, title) {
+  const cell = document.createElement("div");
+  cell.className = "ldgCell";
+  cell.append(content);
+  if (style) applyStyle(style, cell);
+  if (title) cell.title = title;
+  return cell;
+}
+
+/**
+ * Builds a plain link.
+ * @param {string} href The link target.
+ * @param {string} text The link text.
+ * @return {!HTMLAnchorElement} The link.
+ */
+function makeLink(href, text) {
+  const a = document.createElement("a");
+  a.href = href;
+  a.textContent = text;
+  return a;
+}
+
+/**
+ * Link to a post's comments, sorted by top.
+ * @param {string} permalink The post's path, eg "/r/sr/comments/id/slug/".
+ * @return {string} The URL.
+ */
+function commentsUrl(permalink) {
+  const url = new URL(permalink || "/", window.location.origin);
+  url.searchParams.set("sort", "top");
+  return url.href;
+}
+
+/**
+ * Where a post's thumbnail links: the article for outside links, the image
+ * itself for image and gif posts, otherwise the comments.
+ * @param {!Element} post The shreddit-post element.
+ * @return {string} The URL.
+ */
+function thumbTarget(post) {
+  const href = post.getAttribute("content-href");
+  const type = post.getAttribute("post-type");
+  if (href && isExternalDomain(post.getAttribute("domain"))) {
+    return cleanUrl(href);
+  }
+  if (href && (type === "image" || type === "gif")) return href;
+  return commentsUrl(post.getAttribute("permalink"));
+}
+
+/**
+ * Whether a post's domain is outside Reddit (Reddit's own are "self.<sr>",
+ * i.redd.it, v.redd.it, reddit.com...).
+ * @param {?string} domain The post's domain attribute.
+ * @return {boolean} True for an outside site.
+ */
+function isExternalDomain(domain) {
+  if (!domain) return false;
+  return !/^self\.|(^|\.)(redd\.it|reddit\.com|redditmedia\.com)$/.test(domain);
+}
+
+/**
+ * Finds a small picture for a post. Compact view has a thumbnail; Card view
+ * has only the full media, so a small version of that is used.
+ * @param {!Element} post The shreddit-post element.
+ * @return {?string} The image URL, or null if there is none.
+ */
+function postThumbnail(post) {
+  const thumbs = post.querySelectorAll(
+    '[slot="thumbnail"] img, img[slot="thumbnail"]'
+  );
+  for (const img of thumbs) {
+    const src = img.getAttribute("src");
+    if (src && !isIconImage(img)) return src;
+  }
+  const media = post.querySelector('[slot="post-media-container"]') || post;
+  const img = media.querySelector(
+    "img.preview-img, img.media-lightbox-img, img.preview-image, img.object-cover"
+  );
+  const src = img && !isIconImage(img) && smallestSource(img, 200);
+  if (src) return src;
+  const player = post.querySelector("shreddit-player, shreddit-player-2");
+  return player ? player.getAttribute("poster") : null;
+}
+
+/**
+ * Whether an image is a subreddit icon or emoji rather than post content.
+ * @param {!HTMLImageElement} img The image.
+ * @return {boolean} True for icons.
+ */
+function isIconImage(img) {
+  const src = img.getAttribute("src") || "";
+  return (
+    img.classList.contains("shreddit-subreddit-icon__icon") ||
+    img.hasAttribute("data-testid") ||
+    /emoji\.redditmedia\.com/.test(src)
+  );
+}
+
+/**
+ * Picks the smallest srcset entry at least minWidth wide (else the largest),
+ * falling back to the image's src.
+ * @param {!HTMLImageElement} img The image.
+ * @param {number} minWidth The smallest useful width, in pixels.
+ * @return {?string} The image URL, or null if there is none.
+ */
+function smallestSource(img, minWidth) {
+  const srcset = img.getAttribute("srcset") || "";
+  let best = null;
+  for (const [, url, w] of srcset.matchAll(/(\S+)\s+(\d+)w/g)) {
+    const width = Number(w);
+    // Grow while still too small; once big enough, shrink toward minWidth
+    let better = !best;
+    if (best && best.width < minWidth) {
+      better = width > best.width;
+    } else if (best) {
+      better = width >= minWidth && width < best.width;
+    }
+    if (better) best = { url, width };
+  }
+  return best ? best.url : img.getAttribute("src");
+}
+
+/**
+ * Short label for a post with no picture.
+ * @param {string} type The post-type attribute value.
+ * @return {string} The label.
+ */
+function postTypeLabel(type) {
+  if (!type || type === "multi_media") return "post";
+  return type;
+}
+
+/**
+ * Hours since a post was made.
+ * @param {string} stamp The created-timestamp attribute, eg
+ *     "2026-12-11T22:37:22.540000+0000".
+ * @return {number} The age in hours, or NaN if unreadable.
+ */
+function postAgeHours(stamp) {
+  // Trim to milliseconds and add the colon to the offset, for Date.parse
+  const iso = stamp
+    .replace(/(\.\d{3})\d*/, "$1")
+    .replace(/([+-]\d\d)(\d\d)$/, "$1:$2");
+  return (Date.now() - Date.parse(iso)) / 3.6e6;
+}
+
+/**
+ * Formats an age compactly, eg "45m", "18h", "3d".
+ * @param {number} hours The age in hours.
+ * @return {string} The age.
+ */
+function fmtAge(hours) {
+  if (isNaN(hours)) return "?";
+  if (hours < 1) return Math.max(1, Math.round(hours * 60)) + "m";
+  if (hours < 48) return Math.round(hours) + "h";
+  return Math.round(hours / 24) + "d";
+}
+
+/**
+ * Formats a count compactly, eg "845", "5.6k", "120k".
+ * @param {number} n The count.
+ * @return {string} The count.
+ */
+function fmtNum(n) {
+  if (n >= 100000) return Math.round(n / 1000) + "k";
+  if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+  return String(n);
+}
+
+/**
+ * Colors for a score or comment count: the scoreToStyle() tiers. Old pages
+ * show 10000 and up abbreviated (eg "15.4k"), which gets yellow text, so the
+ * same is done here.
+ * @param {number} n The count.
+ * @return {!Object} Inline styles.
+ */
+function countStyle(n) {
+  return scoreToStyle(n >= 10000 ? fmtNum(n) : String(n)).style;
+}
+
+/**
+ * Colors for an upvote ratio: purple at 100%, lime at 85%, yellow at 70% or
+ * less (the score tier colors).
+ * @param {number} ratio The upvote ratio (0-1), or NaN.
+ * @return {!Object} Inline styles.
+ */
+function upStyle(ratio) {
+  if (isNaN(ratio)) return {};
+  return colorStyle(gradStyle((1 - ratio) / (1 - upMin), upColors));
+}
+
+/**
+ * Colors for a post's age, on the age gradient.
+ * @param {number} hours The age in hours, or NaN.
+ * @return {!Object} Inline styles.
+ */
+function ageStyle(hours) {
+  if (isNaN(hours)) return {};
+  return colorStyle(gradStyle(hours / ledgerAgeHours));
+}
+
+/**
+ * A background color with black or white text, whichever reads better.
+ * @param {string} hex The background color, "#rrggbb".
+ * @return {!Object} Inline styles.
+ */
+function colorStyle(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  const lum =
+    (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
+  return { backgroundColor: hex, color: lum > 0.58 ? "black" : "white" };
+}
+
+/**
+ * The upvote ratio at a point on the Up% strip (100% at the left end).
+ * @param {number} frac Fraction (0-1) along the strip.
+ * @return {number} The ratio.
+ */
+function fracToRatio(frac) {
+  return 1 - frac * (1 - upMin);
+}
+
+/** Hides rows that fail a filter, and updates the count and reset button. */
+function applyLedgerFilters() {
+  const rows = ledger.rows.children;
+  for (const row of rows) {
+    const old = Number(row.dataset.ageFrac) > ledgerFilters.age;
+    const low = Number(row.dataset.ratio) < ledgerFilters.up;
+    row.classList.toggle("ldgHidden", old || low);
+  }
+  // Count what actually shows, so rows hidden by the user style count too
+  let shown = 0;
+  for (const row of rows) if (row.offsetParent !== null) shown++;
+  const note = document.getElementById("ldgNote");
+  if (shown === rows.length) {
+    note.textContent = `${rows.length} posts`;
+  } else {
+    note.textContent = `${shown} of ${rows.length} posts`;
+  }
+  const active =
+    ledgerFilters.age !== Infinity || ledgerFilters.up !== -Infinity;
+  document.getElementById("ldgReset").style.display = active ? "" : "none";
+}
+
+/** Clears every filter. */
+function resetLedgerFilters() {
+  ledgerFilters.age = Infinity;
+  ledgerFilters.up = -Infinity;
+  for (const seg of ledger.bar.querySelectorAll(".ldgCut")) {
+    seg.classList.remove("ldgCut");
+  }
+  applyLedgerFilters();
+}
+
+/**
+ * Sorts the rows by a column.
+ * @param {string} key The row dataset key to sort by.
+ * @param {boolean} toggle True for a header click: reverse the order if this
+ *     column is already sorted, else pick its natural first order. False to
+ *     re-apply the current sort (after new rows arrive).
+ */
+function sortLedger(key, toggle) {
+  const isText = ledgerTextKeys.includes(key);
+  if (toggle && ledgerSort.key === key) {
+    ledgerSort.dir = -ledgerSort.dir;
+  } else if (toggle) {
+    ledgerSort.key = key;
+    // Text A-Z and age newest first; numbers biggest first
+    ledgerSort.dir = isText || key === "age" ? 1 : -1;
+  }
+  const rows = [...ledger.rows.children];
+  rows.sort((a, b) => {
+    const x = a.dataset[key];
+    const y = b.dataset[key];
+    if (isText) return ledgerSort.dir * x.localeCompare(y);
+    return ledgerSort.dir * ((Number(x) || 0) - (Number(y) || 0));
+  });
+  ledger.rows.append(...rows);
+}
+
+/**
+ * Reads the saved row height.
+ * @return {number} The height in pixels.
+ */
+function savedRowHeight() {
+  let saved = NaN;
+  try {
+    saved = Number(localStorage.getItem(rowHeightKey));
+  } catch (e) {
+    // Storage blocked: use the default
+  }
+  const { min, max, value } = rowHeightRange;
+  if (!saved || saved < min || saved > max) return value;
+  return saved;
+}
+
+/**
+ * Sets the row (and thumbnail) height, and saves it.
+ * @param {number} px The height in pixels.
+ */
+function setRowHeight(px) {
+  ledger.root.style.setProperty("--ldgRowH", px + "px");
+  document.getElementById("ldgHeight").title = `Row height ${px}px`;
+  try {
+    localStorage.setItem(rowHeightKey, String(px));
+  } catch (e) {
+    // Storage blocked: the height just isn't remembered
+  }
+}
+
+function setLedgerStyles() {
+  const style = document.createElement("style");
+  style.textContent = `
+    /* Reddit's page: header and side columns go, and of the feed only the
+       loader for more posts stays (just below our rows) */
+    reddit-header-large, #left-sidebar-container, #right-sidebar-container,
+    shreddit-feed > :not(faceplate-partial) {
+        display: none ! important;
+    }
+
+    #ldgRoot {
+        --ldgRowH: 62px;
+        --ldgThumbW: calc(var(--ldgRowH) * 1.35);
+        position: relative; z-index: 3;
+        background: white; color: #1a1a1a;
+        font: 14px/1.35 system-ui, sans-serif;
+    }
+    #ldgRoot a { color: inherit; text-decoration: none; }
+    #ldgRoot a:hover { text-decoration: underline; }
+
+    #ldgBar {
+        position: sticky; top: 0; z-index: 5;
+        display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+        padding: 5px 10px; border-bottom: 1px solid #ddd;
+        background: #fafafa; font-size: 12px;
+    }
+    .ldgName { font-weight: bold; font-size: 14px; }
+    .ldgSelect {
+        font: inherit; font-size: 12px; padding: 0 2px; height: 20px;
+        border: 1px solid #999; border-radius: 3px;
+        background: white; color: black; cursor: pointer;
+    }
+    .ldgLegend, .ldgGroup { display: inline-flex; align-items: center; gap: 4px; }
+    .ldgStrip {
+        display: inline-flex; height: 14px; border-radius: 3px;
+        overflow: hidden; outline: 1px solid rgba(0, 0, 0, 0.15);
+    }
+    .ldgStrip span { width: 4.5px; cursor: crosshair; }
+    .ldgStrip span.ldgCut { outline: 2px solid black; outline-offset: -2px; }
+    .ldgEnd { cursor: crosshair; }
+    .ldgEnd:hover { text-decoration: underline; }
+    #ldgNote { color: #888; font-style: italic; }
+    #ldgReset {
+        font: inherit; font-size: 11px; padding: 0 8px; cursor: pointer;
+        border: 1px solid #999; border-radius: 3px; background: #ffe0e0;
+        color: black;
+    }
+    #ldgReset:hover { background: #ffc8c8; }
+    #ldgBar .ldgTor { margin-left: auto; font-size: 12px; }
+
+    /* Right-triangle slider: thin on the left, tall on the right */
+    .ldgWedge {
+        -moz-appearance: none; appearance: none;
+        width: 90px; height: 16px; margin: 0; cursor: ew-resize;
+        background: linear-gradient(to top left, #9aa0a8 50%, transparent 50%);
+    }
+    .ldgWedge::-moz-range-track { background: transparent; }
+    .ldgWedge::-moz-range-thumb {
+        width: 4px; height: 18px; border: 1px solid #333;
+        border-radius: 1px; background: white;
+    }
+
+    #ldgHdr, .ldgRow {
+        display: grid;
+        grid-template-columns: 58px 50px 42px 42px 130px
+                               calc(var(--ldgThumbW) + 6px) minmax(0, 1fr) 140px;
+        align-items: center; font-size: 13px;
+    }
+    #ldgHdr {
+        position: sticky; z-index: 4; height: 24px;
+        background: #f0f0f0; border-bottom: 1px solid #ccc; color: #555;
+        font-size: 11px; font-weight: bold; text-transform: uppercase;
+        letter-spacing: 0.04em;
+    }
+    #ldgHdr div { padding: 0 6px; cursor: pointer; user-select: none; }
+    #ldgHdr div:hover { color: black; }
+    #ldgHdr .ldgR { text-align: right; }
+    .ldgRow { height: var(--ldgRowH); border-bottom: 1px solid #eee; }
+    .ldgRow:hover { background: #f6f8ff; }
+    .ldgRow.ldgHidden { display: none ! important; }
+    .ldgCell {
+        height: 100%; padding: 0 6px; overflow: hidden;
+        display: flex; align-items: center;
+        white-space: nowrap; text-overflow: ellipsis;
+    }
+    /* The four number columns */
+    .ldgRow > .ldgCell:nth-child(-n+4) {
+        justify-content: flex-end; font-weight: 600;
+        font-variant-numeric: tabular-nums;
+    }
+    .ldgThumb {
+        display: flex; align-items: center; justify-content: center;
+        width: var(--ldgThumbW); height: calc(var(--ldgRowH) - 6px);
+        margin: 0 3px; overflow: hidden; border-radius: 3px;
+        background: #f2f2f2;
+    }
+    /* contain, not cover: the whole picture shows */
+    .ldgThumb img {
+        width: 100%; height: 100%; max-width: none; margin: 0;
+        object-fit: contain; display: block;
+    }
+    .ldgNoThumb {
+        color: #888; font-size: 10px; font-weight: 600;
+        text-transform: uppercase; letter-spacing: 0.03em;
+    }
+    .ldgTitle { gap: 6px; }
+    .ldgTitleLink { overflow: hidden; text-overflow: ellipsis; }
+    /* Outside site: a small button ahead of the title; long names crop */
+    .ldgExt {
+        flex: none; max-width: 120px; overflow: hidden;
+        text-overflow: ellipsis; white-space: nowrap;
+        font-size: 11px; line-height: 16px; padding: 0 6px;
+        border: 1px solid #c8ccd2; border-radius: 3px;
+        background: #f7f8fa; color: #444;
+    }
+    #ldgRoot .ldgExt:hover { text-decoration: none; border-color: #888; }
+    .ldgTag {
+        font-size: 10px; font-weight: bold; padding: 0 4px; line-height: 15px;
+        border-radius: 3px; background: #444; color: white;
+    }
+    /* Right-justified, next to the numbers; long names end in "..." */
+    .ldgSubCell { justify-content: flex-end; }
+    #ldgRoot .ldgSub {
+        color: #2a6; font-size: 9.6px;
+        min-width: 0; overflow: hidden; text-overflow: ellipsis;
+    }
+    #ldgRoot .ldgAuth { color: #888; font-size: 11px; }
+  `;
+  document.head.appendChild(style);
+}
+
 function useOld() {
   // auto-redirect to old website if on new one
   const newDom = /^https:\/\/www\./;
@@ -1184,15 +2098,20 @@ function midHex(frac, lo, hi) {
   return mid.toString(16).padStart(2, "0");
 }
 
-function gradStyle(frac) {
-  // Create style string for gradient background color
-  // frac = fraction (0-1) along gradient
-  // Midpoint is taken at 0.5
-  let p1 = recent;
-  let p2 = middle;
+/**
+ * Color at a point along a three-color gradient, midpoint at 0.5.
+ * @param {number} frac Fraction (0-1) along the gradient; clamped.
+ * @param {!Array<!Array<number>>=} stops Three [r, g, b] colors; defaults to
+ *     the age colors.
+ * @return {string} The color as "#rrggbb".
+ */
+function gradStyle(frac, stops) {
+  const [lo, mid, hi] = stops || [recent, middle, later];
+  let p1 = lo;
+  let p2 = mid;
   if (frac > 0.5) {
-    p1 = middle;
-    p2 = later;
+    p1 = mid;
+    p2 = hi;
     frac = (frac - 0.5) * 2;
   } else {
     frac *= 2;
@@ -1316,6 +2235,15 @@ function torSwap() {
   // Do we have a place to put it?
   const tm = topTarg || document.querySelector(".top-matter");
   if (!tm) return;
+  tm.appendChild(makeTorButton());
+}
+
+/**
+ * Builds a button-styled link to this page on the other site: the onion
+ * site from the normal one, and back.
+ * @return {!HTMLAnchorElement} The button.
+ */
+function makeTorButton() {
   const but = document.createElement("a");
   // Swap only the domain, keeping the subdomain (www, old, np...)
   const clearDomain = "reddit.com";
@@ -1344,7 +2272,7 @@ function torSwap() {
     padding: "1px 6px",
     borderRadius: "3px"
   });
-  tm.appendChild(but);
+  return but;
 }
 
 function basicHyperlinks() {
