@@ -23,7 +23,6 @@ School.css
 TASSearch.css
 Detect_Web_Filter
 
-=======
 .#*
 
 ts
@@ -66,3 +65,6 @@ Filter_Amazon_DVDs.db
 Filter_BarnesNoble.db
 Filter_Walmart_DVDs.db
 NewEgg_Filter.db
+
+## npm dependencies (prettier, for UserScript formatting)
+node_modules/
