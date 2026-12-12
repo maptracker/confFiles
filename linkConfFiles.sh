@@ -75,6 +75,21 @@ function link () {
     fi
     TH=`setTilda "$TRG"`
     SH=`setTilda "$SRC" "$LINKDIR" "LINKDIR"`
+    ## Allow the presence of a local file with a "-NoLink" suffix to
+    ## prevent replacement with a symlink, even when force is on.
+    ## Checked before the force/backup logic so a blocked target is
+    ## never moved aside.
+    noLink="$TRG"-NoLink
+    if [[ -e "$noLink" ]]; then
+        msg "33" "
+NoLink file prevents linking of standard files
+   Blocking file: $noLink
+  Ignored source: $SRC
+"
+        echo
+        return
+    fi
+
     if [ -f "$TRG" ] || [ -d "$TRG" ]; then
         # The file already exists
         BKUP="${TRG}-BKUP"
@@ -95,19 +110,6 @@ Target file already exists:
         fi
     fi
 
-    ## Allow the presence of a local file with a "-NoLink" suffix to
-    ## prevent replacement with a symlink, even when force is on:
-    noLink="$TRG"-NoLink
-    if [[ -e "$noLnk" ]]; then
-        msg "33" "
-NoLink file prevents linking of standard files
-   Blocking file: $noLnk
-  Ignored source: $SRC
-"
-        echo
-        return
-    fi
-    
     CHKLINK=$(ln -s "$SRC" "$TRG")
     if [[ -z "$CHKLINK" && -L "$TRG" ]]; then
         # Success - the file is now symlinked to the repo
