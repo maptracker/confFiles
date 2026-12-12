@@ -22,7 +22,7 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.3
+// @version       1.4
 // @grant         none
 // ==/UserScript==
 
@@ -95,7 +95,7 @@ function doubleNext() {
     if (!a) continue;
     const href = a.href;
     if (/count=/.test(href) && !/\+/.test(href)) {
-      a.href = href.replace(/\/r\/([^/]+)\//, (_, sr) => `/r/${sr}+${sr}/`);
+      a.href = doubleSubUrl(href);
       logX("[-] Reddit Comments - Patched Next url");
     }
     but.style.backgroundColor = "green";
@@ -103,9 +103,21 @@ function doubleNext() {
 }
 
 /**
+ * Rewrites "/r/<sr>/" in a URL to "/r/<sr>+<sr>/". URLs that already name
+ * more than one subreddit are left alone.
+ * @param {string} href The URL.
+ * @return {string} The rewritten URL.
+ */
+function doubleSubUrl(href) {
+  if (/\/r\/[^/]*\+/.test(href)) return href;
+  return href.replace(/\/r\/([^/+]+)\//, (_, sr) => `/r/${sr}+${sr}/`);
+}
+
+/**
  * Works out what kind of page this is and starts the matching handler.
  * @return {?string} "wall" (login or humanity check), "post", "feed" (the
- *     front page), or null for pages handled only by modifyDoc().
+ *     front page, or a New layout subreddit page), "listing" (an Old layout
+ *     subreddit page), or null for pages handled only by modifyDoc().
  */
 function identifyContext() {
   if (/^\/login\/?/.test(window.location.pathname)) {
@@ -135,6 +147,21 @@ function identifyContext() {
     // Front page ("/", or "/r/popular/<sort>/" once a sort is picked).
     // Started from a timeout so that every top-level declaration of this
     // script is initialized first.
+    setTimeout(startLedger, 0);
+    return "feed";
+  }
+  // A subreddit's listing, optionally sorted: /r/<sr>/, /r/a+b/top/
+  const isSubList =
+    /^\/r\/[^/]+\/((best|hot|new|rising|controversial|top)\/?)?$/.test(
+      window.location.pathname
+    );
+  if (isSubList && document.querySelector("#siteTable.linklisting")) {
+    // Old layout: a static page of posts
+    setTimeout(startListingLedger, 0);
+    return "listing";
+  }
+  if (isSubList && isNew) {
+    // New layout: a feed like the front page's
     setTimeout(startLedger, 0);
     return "feed";
   }
@@ -1038,11 +1065,13 @@ function markDone(com) {
 }
 
 /* -------------------------------------------------------------------
- * Front page ledger
- * Shows the New layout front page as a table-like list, one row per post,
- * in both of Reddit's views (Card and Compact). Reddit's feed stays in the
- * page with its posts hidden, so its loader sits just below the last row
- * and still fetches more posts when scrolled into view.
+ * Ledger: listing pages as a table-like list, one row per post
+ * - Front page (New layout), in both of Reddit's views (Card and Compact).
+ *   Reddit's feed stays in the page with its posts hidden, so its loader
+ *   sits just below the last row and still fetches more posts when
+ *   scrolled into view.
+ * - Subreddit pages (Old layout), which are static: the rows are built
+ *   once, with Reddit's prev and next links below them.
  * -------------------------------------------------------------------
  */
 
@@ -1058,7 +1087,7 @@ const ledgerFilters = { age: Infinity, up: -Infinity };
 const ledgerSort = { key: null, dir: 1 };
 // Columns sorted as text rather than numbers
 const ledgerTextKeys = ["sortTitle", "sortSub", "sortAuthor"];
-// Hours spanned by the age colors: the Top time range (see feedAgeHours)
+// Hours spanned by the age colors: the Top time range (see pageRange)
 let ledgerAgeHours = 24;
 // Hours in each Top time range, from the "t" URL parameter
 const topRangeHours = {
@@ -1068,6 +1097,15 @@ const topRangeHours = {
   month: 24 * 30,
   year: 24 * 365,
   all: 24 * 365
+};
+// Old layout time range menu text, for each "t" value
+const oldRangeNames = {
+  "past hour": "hour",
+  "past 24 hours": "day",
+  "past week": "week",
+  "past month": "month",
+  "past year": "year",
+  "all time": "all"
 };
 // Upvote ratio at the far (yellow) end of the Up% colors
 const upMin = 0.7;
@@ -1082,8 +1120,40 @@ const rowHeightKey = "redditLedgerRowHeight";
 const rowHeightRange = { min: 34, max: 124, step: 2, value: 62 };
 // Sort orders for the front page, if Reddit's own sort menu isn't found
 const feedSorts = ["best", "hot", "new", "top", "rising"];
+// Sort orders for subreddit pages
+const listingSorts = ["hot", "new", "rising", "controversial", "top"];
+// Columns: header label, sort key, classes, and grid width. A column with
+// `hideWith` is left out while the ledger root has that class (see
+// updateLedgerColumns).
+const ledgerColumns = [
+  { label: "Score", key: "score", cls: "ldgR", width: "58px" },
+  { label: "Coms", key: "comments", cls: "ldgR", width: "50px" },
+  {
+    label: "Up%",
+    key: "ratio",
+    cls: "ldgR ldgColUp",
+    width: "42px",
+    hideWith: "ldgNoUp"
+  },
+  { label: "Age", key: "age", cls: "ldgR", width: "42px" },
+  {
+    label: "Subreddit",
+    key: "sortSub",
+    cls: "ldgR ldgColSub",
+    width: "130px",
+    hideWith: "ldgNoSub"
+  },
+  { label: "", key: null, cls: "", width: "calc(var(--ldgThumbW) + 6px)" },
+  { label: "Title", key: "sortTitle", cls: "", width: "minmax(0, 1fr)" },
+  { label: "Author", key: "sortAuthor", cls: "", width: "140px" }
+];
 // The ledger's parts, once built
 const ledger = { root: null, bar: null, hdr: null, rows: null };
+// What the page is: set by startLedger() or startListingLedger(). Holds
+// name (shown in the bar), sorts (choices for the sort drop-down: label,
+// href, selected), showRange (whether to offer Top's time ranges) and
+// range (the current "t" value, or "").
+let ledgerPage = null;
 const scheduleFeedScan = batchCalls(scanFeed, 200);
 
 /** Waits for Reddit's feed, then builds the ledger and keeps it filled. */
@@ -1093,11 +1163,26 @@ function startLedger() {
   if (!feed.querySelector("shreddit-post")) {
     return retryLater(startLedger, "feed posts");
   }
-  ledgerAgeHours = feedAgeHours();
+  const sub = window.location.pathname.match(/^\/r\/([^/]+)/);
+  let name = "Front page";
+  if (sub && sub[1].toLowerCase() !== "popular") name = "r/" + sub[1];
+  ledgerPage = {
+    name,
+    sorts: feedSortChoices(),
+    showRange: /\/top\/?$/.test(window.location.pathname),
+    range: pageRange()
+  };
+  ledgerAgeHours = topRangeHours[ledgerPage.range] || topRangeHours.day;
   logX(`[1] Reddit Comments - Building ledger, age scale ${ledgerAgeHours}h`);
   // Hide Reddit's posts and add our rows in one go, so the feed's loader
   // never shows at the top of the page and loads posts too early
-  setLedgerStyles();
+  // Everything beside the feed on its way up (subreddit banner, header,
+  // tabs) goes too
+  setLedgerStyles(`
+    reddit-header-large, #left-sidebar-container, #right-sidebar-container,
+    #subgrid-container > :not(:has(shreddit-feed)),
+    main#main-content > :not(:has(shreddit-feed)),
+    shreddit-feed > :not(faceplate-partial)`);
   buildLedger();
   scanFeed();
   // New posts arrive as Reddit's loader fetches them
@@ -1109,13 +1194,93 @@ function startLedger() {
 }
 
 /**
- * Hours spanned by the age colors: the Top time range from the "t" URL
- * parameter. Other sorts have none, and Top defaults to a day, so 24.
- * @return {number} The hours.
+ * Builds the ledger for an Old layout subreddit page, replacing the page.
+ * The page is static: every post is already in it.
  */
-function feedAgeHours() {
-  const range = new URLSearchParams(window.location.search).get("t") || "";
-  return topRangeHours[range.toLowerCase()] || topRangeHours.day;
+function startListingLedger() {
+  ledgerPage = listingPageInfo();
+  ledgerAgeHours = topRangeHours.day;
+  if (ledgerPage.showRange) {
+    ledgerAgeHours = topRangeHours[ledgerPage.range] || topRangeHours.day;
+  }
+  logX(`[1] Reddit Comments - Building ledger, age scale ${ledgerAgeHours}h`);
+  setLedgerStyles("body > :not(#ldgRoot)");
+  buildLedger();
+  let added = 0;
+  for (const thing of document.querySelectorAll("#siteTable > .thing.link")) {
+    // Ads
+    if (thing.dataset.promoted === "true") continue;
+    if (addLedgerRow(postFromThing(thing))) added++;
+  }
+  ledger.root.appendChild(buildPageLinks());
+  logX(`[+] Reddit Comments - ${added} rows`);
+  updateLedgerColumns();
+  applyLedgerFilters();
+}
+
+/**
+ * Describes an Old layout subreddit page for the ledger bar: its name, its
+ * sort orders, and its time range.
+ * @return {!Object} The page details (see ledgerPage).
+ */
+function listingPageInfo() {
+  const [, spec, pathSort] =
+    window.location.pathname.match(/^\/r\/([^/]+)\/?([a-z]*)/) || [];
+  // One name, even if given twice
+  const names = [];
+  for (const n of spec.split("+")) {
+    const seen = names.some((x) => x.toLowerCase() === n.toLowerCase());
+    if (n && !seen) names.push(n);
+  }
+  const base = names.length === 1 ? `${names[0]}+${names[0]}` : spec;
+  let sort = "hot";
+  if (listingSorts.includes(pathSort)) sort = pathSort;
+  const sorts = listingSorts.map((s) => ({
+    label: s[0].toUpperCase() + s.slice(1),
+    href: s === "hot" ? `/r/${base}/` : `/r/${base}/${s}/`,
+    selected: s === sort
+  }));
+  return {
+    name: names.map((n) => "r/" + n).join(" + "),
+    sorts,
+    showRange: sort === "top" || sort === "controversial",
+    range: pageRange()
+  };
+}
+
+/**
+ * The listing's time range: the "t" URL parameter, else (Old layout) the
+ * range selected in Reddit's "links from:" menu.
+ * @return {string} A topRangeHours key, or "" if none is set.
+ */
+function pageRange() {
+  const param = new URLSearchParams(window.location.search).get("t") || "";
+  if (topRangeHours[param.toLowerCase()]) return param.toLowerCase();
+  const sel = document.querySelector(".menuarea .dropdown.lightdrop .selected");
+  if (!sel) return "";
+  return oldRangeNames[sel.textContent.trim().toLowerCase()] || "";
+}
+
+/**
+ * Builds the row of prev and next links below an Old layout listing, from
+ * Reddit's own, with the subreddit name doubled when it names only one.
+ * @return {!HTMLDivElement} The row (empty on a single page).
+ */
+function buildPageLinks() {
+  const nav = document.createElement("div");
+  nav.id = "ldgPages";
+  const links = [
+    [".prev-button a", "‹ prev"],
+    [".next-button a", "next ›"]
+  ];
+  for (const [sel, text] of links) {
+    const a = document.querySelector(".nav-buttons " + sel);
+    if (!a) continue;
+    const link = makeLink(doubleSubUrl(a.href), text);
+    link.className = "ldgPage";
+    nav.appendChild(link);
+  }
+  return nav;
 }
 
 /** Builds the (empty) ledger at the top of the page. */
@@ -1148,7 +1313,7 @@ function buildLedgerBar() {
   bar.id = "ldgBar";
   const name = document.createElement("span");
   name.className = "ldgName";
-  name.textContent = "Front page";
+  name.textContent = ledgerPage.name;
 
   const ageLegend = makeLegend(
     "now",
@@ -1174,6 +1339,7 @@ function buildLedgerBar() {
       applyLedgerFilters();
     }
   );
+  upLegend.classList.add("ldgColUp");
 
   // Row height: a wedge-shaped slider, narrow on the left
   const range = makeRange(rowHeightRange, setRowHeight);
@@ -1183,7 +1349,7 @@ function buildLedgerBar() {
   const height = document.createElement("span");
   height.className = "ldgGroup";
   height.title = "Row height";
-  height.append("\u2195", range);
+  height.append("↕", range);
 
   const note = document.createElement("span");
   note.id = "ldgNote";
@@ -1195,11 +1361,8 @@ function buildLedgerBar() {
   const tor = makeTorButton();
   tor.classList.add("ldgTor");
 
-  bar.append(name, buildSortSelect());
-  // Time range, only when sorted by Top
-  if (/\/top\/?$/.test(window.location.pathname)) {
-    bar.append(buildRangeSelect());
-  }
+  bar.append(name, buildSortSelect(ledgerPage.sorts));
+  if (ledgerPage.showRange) bar.append(buildRangeSelect());
   bar.append(ageLegend, upLegend, height);
   bar.append(note, reset, tor);
   return bar;
@@ -1207,13 +1370,13 @@ function buildLedgerBar() {
 
 /**
  * Builds a drop-down of Top's time ranges (hour to all). Picking one loads
- * this page with that range in the "t" URL parameter, which also sets the
- * age scale (see feedAgeHours).
+ * the first page of this listing with that range in the "t" URL parameter,
+ * which also sets the age scale (see pageRange).
  * @return {!HTMLSelectElement} The drop-down.
  */
 function buildRangeSelect() {
   const url = new URL(window.location.href);
-  const current = (url.searchParams.get("t") || "day").toLowerCase();
+  const current = ledgerPage.range || "day";
   const select = document.createElement("select");
   select.id = "ldgRange";
   select.className = "ldgSelect";
@@ -1226,6 +1389,10 @@ function buildRangeSelect() {
     select.appendChild(opt);
   }
   select.addEventListener("change", () => {
+    // Back to the first page (Old layout paging parameters)
+    for (const key of ["count", "after", "before"]) {
+      url.searchParams.delete(key);
+    }
     url.searchParams.set("t", select.value);
     window.location.href = url.href;
   });
@@ -1233,16 +1400,17 @@ function buildRangeSelect() {
 }
 
 /**
- * Builds a drop-down of the feed's sort orders (Best, Hot, New...), taken
- * from Reddit's own sort menu. Picking one loads that page.
- * @return {!HTMLSelectElement} The drop-down.
+ * The feed's sort orders (Best, Hot, New...), taken from Reddit's own sort
+ * menu. Works for the front page and for New layout subreddit pages.
+ * @return {!Array<{label: string, href: string, selected: boolean}>} The
+ *     choices.
  */
-function buildSortSelect() {
+function feedSortChoices() {
   let choices = [];
   // The sort named in the address (eg /r/popular/top/), if any, decides
   // which choice is shown as current
-  const pathSort = (window.location.pathname.match(/^\/r\/popular\/([a-z]+)/) ||
-    [])[1];
+  const [, base, pathSort] =
+    window.location.pathname.match(/^\/r\/([^/]+)\/([a-z]+)?/) || [];
   const menu = document.querySelector(
     'shreddit-sort-dropdown[sort-event="feed-sort-change"]'
   );
@@ -1258,10 +1426,20 @@ function buildSortSelect() {
   if (choices.length === 0) {
     choices = feedSorts.map((sort) => ({
       label: sort[0].toUpperCase() + sort.slice(1),
-      href: `/r/popular/${sort}/`,
+      href: `/r/${base || "popular"}/${sort}/`,
       selected: sort === pathSort
     }));
   }
+  return choices;
+}
+
+/**
+ * Builds the sort drop-down. Picking a sort loads that page.
+ * @param {!Array<{label: string, href: string, selected: boolean}>} choices
+ *     The sort orders.
+ * @return {!HTMLSelectElement} The drop-down.
+ */
+function buildSortSelect(choices) {
   const select = document.createElement("select");
   select.id = "ldgSort";
   select.className = "ldgSelect";
@@ -1331,18 +1509,8 @@ function makeLegend(startText, colorAt, endText, tipFor, onPick) {
 function buildLedgerHeader() {
   const hdr = document.createElement("div");
   hdr.id = "ldgHdr";
-  const cols = [
-    ["Score", "score", "ldgR"],
-    ["Coms", "comments", "ldgR"],
-    ["Up%", "ratio", "ldgR"],
-    ["Age", "age", "ldgR"],
-    ["Subreddit", "sortSub", "ldgR"],
-    ["", null, ""],
-    ["Title", "sortTitle", ""],
-    ["Author", "sortAuthor", ""]
-  ];
   /* jshint loopfunc: true */
-  for (const [label, key, cls] of cols) {
+  for (const { label, key, cls } of ledgerColumns) {
     const col = document.createElement("div");
     col.className = cls;
     col.textContent = label;
@@ -1356,6 +1524,23 @@ function buildLedgerHeader() {
 }
 
 /**
+ * Leaves out the Subreddit column when every row is from one subreddit, and
+ * the Up% column (and its filter) when no row has an upvote ratio (Old
+ * layout listings don't give one).
+ */
+function updateLedgerColumns() {
+  const rows = [...ledger.rows.children];
+  const subs = new Set(rows.map((row) => row.dataset.sortSub));
+  const anyRatio = rows.some((row) => !isNaN(parseFloat(row.dataset.ratio)));
+  ledger.root.classList.toggle("ldgNoSub", subs.size <= 1);
+  ledger.root.classList.toggle("ldgNoUp", !anyRatio);
+  const widths = ledgerColumns
+    .filter((col) => !ledger.root.classList.contains(col.hideWith))
+    .map((col) => col.width);
+  ledger.root.style.setProperty("--ldgCols", widths.join(" "));
+}
+
+/**
  * Adds a row for every post in the feed that doesn't have one yet.
  */
 function scanFeed() {
@@ -1364,15 +1549,13 @@ function scanFeed() {
   for (const post of document.querySelectorAll("shreddit-feed shreddit-post")) {
     if (donePosts.has(post)) continue;
     donePosts.add(post);
-    const id = post.getAttribute("id") || post.getAttribute("permalink");
-    if (!id) continue;
-    if (ledgerIds.has(id)) {
+    const info = postFromShreddit(post);
+    if (!info.id) continue;
+    if (addLedgerRow(info)) {
+      added++;
+    } else {
       repeats++;
-      continue;
     }
-    ledgerIds.add(id);
-    ledger.rows.appendChild(buildLedgerRow(post));
-    added++;
   }
   if (repeats > 0) {
     logX(`[-] Reddit Comments - Skipped ${repeats} posts already shown`);
@@ -1380,28 +1563,118 @@ function scanFeed() {
   if (added === 0) return;
   logX(`[+] Reddit Comments - ${added} new rows, ${ledgerIds.size} in all`);
   if (ledgerSort.key) sortLedger(ledgerSort.key, false);
+  updateLedgerColumns();
   applyLedgerFilters();
+}
+
+/**
+ * Adds a post's row, unless the post already has one.
+ * @param {!Object} info The post (see postFromShreddit).
+ * @return {boolean} True if a row was added.
+ */
+function addLedgerRow(info) {
+  if (ledgerIds.has(info.id)) return false;
+  ledgerIds.add(info.id);
+  ledger.rows.appendChild(buildLedgerRow(info));
+  return true;
+}
+
+/**
+ * Reads what the ledger shows from a New layout post.
+ * @param {!Element} post The shreddit-post element.
+ * @return {!Object} The post: id, score, coms, ratio (NaN if unknown),
+ *     hours (age), title, sub, author, domain, permalink, contentHref,
+ *     type (as in post-type), thumb (image URL or null), flair, and tags
+ *     (eg ["spoiler"]).
+ */
+function postFromShreddit(post) {
+  const attr = (key) => post.getAttribute(key) || "";
+  const tags = [];
+  if (post.hasAttribute("spoiler")) tags.push("spoiler");
+  const flair = post.querySelector("shreddit-post-flair");
+  return {
+    id: attr("id") || attr("permalink"),
+    score: Number(attr("score")) || 0,
+    coms: Number(attr("comment-count")) || 0,
+    ratio: parseFloat(attr("upvote-ratio")),
+    hours: postAgeHours(attr("created-timestamp")),
+    title: attr("post-title"),
+    sub: attr("subreddit-name"),
+    author: attr("author"),
+    domain: attr("domain"),
+    permalink: attr("permalink"),
+    contentHref: attr("content-href"),
+    type: attr("post-type"),
+    thumb: postThumbnail(post),
+    flair: flair ? flair.textContent.replace(/\s+/g, " ").trim() : "",
+    tags
+  };
+}
+
+/**
+ * Reads what the ledger shows from an Old layout post, mostly from its
+ * data-* attributes. The Old layout has no upvote ratio.
+ * @param {!HTMLDivElement} thing The post's div.thing.
+ * @return {!Object} The post (see postFromShreddit).
+ */
+function postFromThing(thing) {
+  const d = thing.dataset;
+  const titleLink = thing.querySelector("a.title");
+  const img = thing.querySelector("a.thumbnail img");
+  const flair = thing.querySelector(".linkflairlabel");
+  const tags = [];
+  if (thing.classList.contains("stickied")) tags.push("pinned");
+  if (d.nsfw === "true") tags.push("nsfw");
+  if (d.spoiler === "true") tags.push("spoiler");
+  let contentHref = "";
+  if (d.url) contentHref = new URL(d.url, window.location.origin).href;
+  return {
+    id: d.fullname || d.permalink,
+    score: Number(d.score) || 0,
+    coms: Number(d.commentsCount) || 0,
+    ratio: NaN,
+    hours: (Date.now() - Number(d.timestamp)) / 3.6e6,
+    title: titleLink ? titleLink.textContent.trim() : "",
+    sub: d.subreddit || "",
+    author: d.author || "",
+    domain: d.domain || "",
+    permalink: d.permalink || "",
+    contentHref,
+    type: thingType(d),
+    thumb: img ? img.src : null,
+    flair: flair ? flair.textContent.trim() : "",
+    tags
+  };
+}
+
+/**
+ * Works out an Old layout post's type, named as in post-type.
+ * @param {!DOMStringMap} d The post's dataset.
+ * @return {string} The type.
+ */
+function thingType(d) {
+  const domain = d.domain || "";
+  if (d.isGallery === "true") return "gallery";
+  if (/^self\./.test(domain)) return "text";
+  if (domain === "v.redd.it") return "video";
+  if (domain === "i.redd.it") {
+    return /\.gif/.test(d.url || "") ? "gif" : "image";
+  }
+  if (d.crosspostRootTitle) return "crosspost";
+  return "link";
 }
 
 /**
  * Builds the ledger row for one post. The row is a div carrying
  * data-subreddit, data-author and data-domain, so the masking rules in
  * Reddit.user.css can hide it.
- * @param {!Element} post The shreddit-post element.
+ * @param {!Object} info The post (see postFromShreddit).
  * @return {!HTMLDivElement} The row.
  */
-function buildLedgerRow(post) {
-  const attr = (key) => post.getAttribute(key) || "";
-  const score = Number(attr("score")) || 0;
-  const coms = Number(attr("comment-count")) || 0;
-  // NaN if missing: then never hidden by the Up% filter
-  const ratio = parseFloat(attr("upvote-ratio"));
-  const hours = postAgeHours(attr("created-timestamp"));
-  const title = attr("post-title") || "(no title)";
-  const sub = attr("subreddit-name");
-  const author = attr("author");
-  const domain = attr("domain");
-  const comUrl = commentsUrl(attr("permalink"));
+function buildLedgerRow(info) {
+  const { score, coms, ratio, hours, sub, author, domain } = info;
+  const title = info.title || "(no title)";
+  const comUrl = commentsUrl(info.permalink);
 
   const row = document.createElement("div");
   row.className = "ldgRow";
@@ -1424,33 +1697,35 @@ function buildLedgerRow(post) {
   comLink.title = `${coms.toLocaleString()} comments`;
   let up = "?";
   if (!isNaN(ratio)) up = String(Math.round(ratio * 100));
+  const upCell = ledgerCell(up, upStyle(ratio), `${up}% upvoted`);
+  upCell.classList.add("ldgColUp");
   row.append(
     ledgerCell(fmtNum(score), countStyle(score), `${score} points`),
     ledgerCell(comLink, countStyle(coms)),
-    ledgerCell(up, upStyle(ratio), `${up}% upvoted`),
+    upCell,
     ledgerCell(fmtAge(hours), ageStyle(hours))
   );
+  for (const cell of row.children) cell.classList.add("ldgNum");
 
   // Subreddit, next to the numbers so it is read along with them
   const subLink = makeLink(`/r/${sub}+${sub}/`, `r/${sub}`);
   subLink.className = "ldgSub";
   const subCell = ledgerCell(subLink, null);
-  subCell.classList.add("ldgSubCell");
+  subCell.classList.add("ldgSubCell", "ldgColSub");
   row.appendChild(subCell);
 
   // Thumbnail, linked to the content
-  const thumb = makeLink(thumbTarget(post), "");
+  const thumb = makeLink(thumbTarget(info), "");
   thumb.className = "ldgThumb";
-  const src = postThumbnail(post);
-  if (src) {
+  if (info.thumb) {
     const img = document.createElement("img");
-    img.src = src;
+    img.src = info.thumb;
     img.alt = "";
     img.loading = "lazy";
     thumb.appendChild(img);
   } else {
     thumb.classList.add("ldgNoThumb");
-    thumb.textContent = postTypeLabel(attr("post-type"));
+    thumb.textContent = postTypeLabel(info.type);
   }
   row.appendChild(thumb);
 
@@ -1459,7 +1734,7 @@ function buildLedgerRow(post) {
   const titleCell = document.createElement("div");
   titleCell.className = "ldgCell ldgTitle";
   if (isExternalDomain(domain)) {
-    const ext = makeLink(cleanUrl(attr("content-href")), domain);
+    const ext = makeLink(cleanUrl(info.contentHref), domain);
     ext.textContent = domain.replace(/^www\./, "");
     ext.className = "ldgExt";
     ext.title = domain;
@@ -1469,10 +1744,16 @@ function buildLedgerRow(post) {
   titleLink.className = "ldgTitleLink";
   titleLink.title = title;
   titleCell.appendChild(titleLink);
-  if (post.hasAttribute("spoiler")) {
+  if (info.flair) {
+    const flair = document.createElement("span");
+    flair.className = "ldgFlair";
+    flair.textContent = info.flair;
+    titleCell.appendChild(flair);
+  }
+  for (const text of info.tags) {
     const tag = document.createElement("span");
     tag.className = "ldgTag";
-    tag.textContent = "spoiler";
+    tag.textContent = text;
     titleCell.appendChild(tag);
   }
   row.appendChild(titleCell);
@@ -1527,17 +1808,14 @@ function commentsUrl(permalink) {
 /**
  * Where a post's thumbnail links: the article for outside links, the image
  * itself for image and gif posts, otherwise the comments.
- * @param {!Element} post The shreddit-post element.
+ * @param {!Object} info The post (see postFromShreddit).
  * @return {string} The URL.
  */
-function thumbTarget(post) {
-  const href = post.getAttribute("content-href");
-  const type = post.getAttribute("post-type");
-  if (href && isExternalDomain(post.getAttribute("domain"))) {
-    return cleanUrl(href);
-  }
-  if (href && (type === "image" || type === "gif")) return href;
-  return commentsUrl(post.getAttribute("permalink"));
+function thumbTarget(info) {
+  const href = info.contentHref;
+  if (href && isExternalDomain(info.domain)) return cleanUrl(href);
+  if (href && (info.type === "image" || info.type === "gif")) return href;
+  return commentsUrl(info.permalink);
 }
 
 /**
@@ -1801,19 +2079,23 @@ function setRowHeight(px) {
   }
 }
 
-function setLedgerStyles() {
+/**
+ * Adds the ledger's styles.
+ * @param {string} hidden Selector for the parts of Reddit's page to hide.
+ *     On a feed: everything but the feed's loader for more posts, which
+ *     stays just below our rows.
+ */
+function setLedgerStyles(hidden) {
   const style = document.createElement("style");
   style.textContent = `
-    /* Reddit's page: header and side columns go, and of the feed only the
-       loader for more posts stays (just below our rows) */
-    reddit-header-large, #left-sidebar-container, #right-sidebar-container,
-    shreddit-feed > :not(faceplate-partial) {
+    ${hidden} {
         display: none ! important;
     }
 
     #ldgRoot {
         --ldgRowH: 62px;
         --ldgThumbW: calc(var(--ldgRowH) * 1.35);
+        --ldgCols: ${ledgerColumns.map((col) => col.width).join(" ")};
         position: relative; z-index: 3;
         background: white; color: #1a1a1a;
         font: 14px/1.35 system-ui, sans-serif;
@@ -1865,8 +2147,7 @@ function setLedgerStyles() {
 
     #ldgHdr, .ldgRow {
         display: grid;
-        grid-template-columns: 58px 50px 42px 42px 130px
-                               calc(var(--ldgThumbW) + 6px) minmax(0, 1fr) 140px;
+        grid-template-columns: var(--ldgCols);
         align-items: center; font-size: 13px;
     }
     #ldgHdr {
@@ -1886,8 +2167,11 @@ function setLedgerStyles() {
         display: flex; align-items: center;
         white-space: nowrap; text-overflow: ellipsis;
     }
-    /* The four number columns */
-    .ldgRow > .ldgCell:nth-child(-n+4) {
+    /* Columns left out (see updateLedgerColumns) */
+    #ldgRoot.ldgNoUp .ldgColUp, #ldgRoot.ldgNoSub .ldgColSub {
+        display: none ! important;
+    }
+    .ldgRow > .ldgNum {
         justify-content: flex-end; font-weight: 600;
         font-variant-numeric: tabular-nums;
     }
@@ -1928,6 +2212,20 @@ function setLedgerStyles() {
         min-width: 0; overflow: hidden; text-overflow: ellipsis;
     }
     #ldgRoot .ldgAuth { color: #888; font-size: 11px; }
+    .ldgFlair {
+        flex: none; max-width: 140px; overflow: hidden;
+        text-overflow: ellipsis; font-size: 10px; line-height: 15px;
+        padding: 0 5px; border: 1px solid #ccc; border-radius: 3px;
+        color: #666;
+    }
+    /* Prev and next links, below the rows (Old layout listings) */
+    #ldgPages { display: flex; gap: 10px; padding: 10px; }
+    #ldgPages:empty { display: none; }
+    #ldgRoot .ldgPage {
+        padding: 2px 12px; border: 1px solid #999; border-radius: 3px;
+        background: #f0f0f0; color: black; font-size: 13px;
+    }
+    #ldgRoot .ldgPage:hover { background: #e0e6ff; text-decoration: none; }
   `;
   document.head.appendChild(style);
 }
