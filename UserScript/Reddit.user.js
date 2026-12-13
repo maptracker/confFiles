@@ -22,7 +22,7 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.4
+// @version       1.5
 // @grant         none
 // ==/UserScript==
 
@@ -42,8 +42,6 @@
 
 // All comment (or post) elements, as {el, score} objects
 const coms = [];
-// ID of the comment range slider
-const comRangeFilter = "comRangeFilter";
 const comAreaClass = "commentarea";
 const comEl = document.querySelector("." + comAreaClass);
 const noteEl = document.createElement("div");
@@ -51,22 +49,28 @@ const noteEl = document.createElement("div");
 let topTarg = null;
 // Tracking how many times we tried to find content
 let contentSearchCount = 0;
-let waitingForTitle = 0;
-let opAuthor = "DummyInitialValue";
 
 logX("-- Reddit Comment Highlighter --");
 
-// Start the cascade looking to configure New Reddit
-let infoDiv, newSpace, contentDiv, commentDiv, moreDiv;
+// Our post page: the whole space, its header, content and comment areas,
+// and the holder for Reddit's "load more comments" element
+let newSpace, headDiv, contentDiv, commentDiv, moreDiv;
 // The shreddit-post element, once found (clearPost() removes it from the page)
 let postEl = null;
-// Lookup to help rebuild comment hierarchy: thingid => relocated div
+// Lookup to help rebuild comment hierarchy: thingid => comment record
 const comLookup = new Map();
 // Original shreddit-comment elements already handled
 const doneComs = new WeakSet();
 
 // Post types relocateByType() and probeForContent() know how to show
-const knownPostTypes = ["text", "image", "gallery", "video", "link"];
+const knownPostTypes = [
+  "text",
+  "image",
+  "gallery",
+  "video",
+  "link",
+  "customPost"
+];
 
 // Rescans the comments shortly after the page changes: a burst of changes
 // costs one pass. The changes a pass makes itself trigger one more pass,
@@ -134,10 +138,9 @@ function identifyContext() {
   const isComment = /\/comments\//.test(window.location.pathname);
   const isNew = /^www\./.test(window.location.hostname);
   if (isComment && isNew) {
-    // New Reddit comment page
-    makeNewSpace();
-    // Start waiting for content to appear
-    relocateMetadata();
+    // New Reddit comment page. Started from a timeout so that every
+    // top-level declaration of this script is initialized first.
+    setTimeout(startPostPage, 0);
     return "post";
   }
   if (
@@ -295,54 +298,310 @@ function goToPage(dest) {
   }
 }
 
-function makeNewSpace() {
+/* -------------------------------------------------------------------
+ * Post (comments) pages, New layout
+ * Reddit's app is hidden and the post is rebuilt in #newSpace:
+ * - A header: one line of colored chips (score, Up%, comments, age,
+ *   subreddit, author, flair, outside site), the title, and a details line.
+ * - The content. Reddit's own elements are moved in where that keeps them
+ *   working (text, players, embeds); images get plain tags. One wedge
+ *   slider sets the gallery tile size or the media height.
+ * - The comments, filed under their parents as they arrive (with the page,
+ *   from "load more comments" and from "N more replies"). A sticky bar
+ *   filters them by score and sorts them; replies hang from colored rails.
+ * ------------------------------------------------------------------- */
+
+// The post: creation time (ms since 1970), age (hours) and author
+const postInfo = { ms: NaN, ageH: NaN, author: null };
+// Every relocated comment, in arrival order. Each is a record: el (the
+// comment's div), body (its own header and text), kids (its replies' div),
+// score, order (arrival), ms (creation time), parent (record or null).
+const postComs = [];
+// Comment bar settings: the lowest score shown; how a comment below it
+// with shown replies looks ("dim" or "hide"); sibling order ("top", "page"
+// for Reddit's, "new", "old")
+const comView = { thresh: -Infinity, parents: "dim", sort: "top" };
+// Rail colors, by comment depth
+const railColors = [
+  "#8fb3ff",
+  "#8bd9a0",
+  "#f3c77a",
+  "#f29b93",
+  "#c9a0f7",
+  "#7fd3d3"
+];
+// Media size sliders, in pixels, remembered between visits
+const mediaSizes = {
+  tile: {
+    key: "redditPostTileSize",
+    prop: "--pmTile",
+    label: "Tile size",
+    min: 100,
+    max: 600,
+    step: 10,
+    value: 200
+  },
+  height: {
+    key: "redditPostMediaHeight",
+    prop: "--pmMediaH",
+    label: "Media height",
+    min: 200,
+    max: 1200,
+    step: 10,
+    value: 600
+  }
+};
+// Hours spanned by the post's age colors
+const postAgeScale = 24 * 7;
+// The most bars in the comment score chart
+const histoBars = 30;
+
+/** Builds our space at the top of the page, then starts filling it. */
+function startPostPage() {
   setStyles();
-  newSpace = document.createElement("div");
+  newSpace = makeEl("div");
   newSpace.id = "newSpace";
+  for (const size of Object.values(mediaSizes)) {
+    newSpace.style.setProperty(size.prop, savedSize(size) + "px");
+  }
+  headDiv = makeEl("div");
+  headDiv.id = "pmHead";
+  newSpace.appendChild(headDiv);
   document.body.insertBefore(newSpace, document.body.firstChild);
-  infoDiv = document.createElement("div");
-  infoDiv.id = "infoDiv";
-  newSpace.appendChild(infoDiv);
-  logX(`[0] Reddit Comments II - Created ${infoDiv.id}`);
+  logX(`[0] Reddit Comments II - Created ${newSpace.id}`);
+  relocateMetadata();
 }
 
+/**
+ * Builds an element.
+ * @param {string} tag The tag name.
+ * @param {string=} className Optional class(es).
+ * @param {string=} text Optional text content.
+ * @return {!HTMLElement} The new element.
+ */
+function makeEl(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+/**
+ * Reads a numeric attribute.
+ * @param {!Element} el The element.
+ * @param {string} name The attribute.
+ * @return {number} Its value, or NaN if missing or empty.
+ */
+function numAttr(el, name) {
+  const v = el.getAttribute(name);
+  return v === null || v === "" ? NaN : Number(v);
+}
+
+/** Waits for the post element, then builds the header from it. */
 function relocateMetadata() {
-  if (!newSpace) {
-    logX("[x] Reddit Comments - Metadata relocation didn't find newSpace");
-    return null;
-  }
   postEl = document.querySelector("shreddit-post");
   if (!postEl) return retryLater(relocateMetadata, "shreddit-post");
-  const postSroot = postEl.shadowRoot;
-  if (!postSroot) return retryLater(relocateMetadata, "post's shadowRoot");
-  const acts = postSroot.querySelector("rpl-action-bar");
-  if (!acts) return retryLater(relocateMetadata, "rpl-action-bar");
-  // Check this before moving anything, so a retry finds everything in place
-  const info = document.getElementById("pdp-credit-bar");
-  if (!info) return retryLater(relocateMetadata, "pdp-credit-bar");
-
-  opAuthor = postEl.getAttribute("author");
-  logX(`[1] Reddit Comments II - Metadata found. Author: ${opAuthor}`);
-  // The topBar is a table holding simplified information about this page
-  // Upvotes
-  const num = acts.querySelector("faceplate-number");
-  const pts = num ? num.getAttribute("number") : postEl.getAttribute("score");
-  const numTD = makeCell(num || pts || "?");
-  applyStyle(scoreToStyle(pts).style, numTD);
-  const topBar = [numTD];
-  // Upvote ratio
-  const upr = postEl.getAttribute("upvote-ratio");
-  if (upr) topBar.push(makeCell(`${Math.round(100 * upr)}%`, "Upvote Ratio"));
-  topBar.push(
-    makeCell(
-      info.querySelector(".author-name") || opAuthor || "Unknown Author"
-    ),
-    makeCell(info.querySelector("faceplate-timeago") || "Unknown Date"),
-    makeCell(info.querySelector("faceplate-hovercard") || "Unknown Subreddit")
+  postInfo.author = postEl.getAttribute("author");
+  postInfo.ms = parseStamp(postEl.getAttribute("created-timestamp") || "");
+  postInfo.ageH = (Date.now() - postInfo.ms) / 3.6e6;
+  logX(`[1] Reddit Comments II - Post found. Author: ${postInfo.author}`);
+  const h1 = postEl.querySelector("h1");
+  const title = makeEl(
+    "h1",
+    "pmTitle",
+    postEl.getAttribute("post-title") || (h1 ? h1.textContent.trim() : "")
   );
-  logX(`[2] Reddit Comments II - Info bar with ${topBar.length} details`);
-  infoDiv.appendChild(makeMetaRow(topBar));
-  relocateTitle();
+  headDiv.append(buildSummaryLine(), title, buildDetailsLine());
+  relocatePostContent();
+  return true;
+}
+
+/**
+ * Builds a small colored box holding a number or short text.
+ * @param {string} text The text.
+ * @param {?Object} style Inline styles (colors).
+ * @param {string=} title Optional hover text.
+ * @param {boolean=} small Whether to draw it smaller.
+ * @return {!HTMLSpanElement} The chip.
+ */
+function makeChip(text, style, title, small) {
+  const chip = makeEl("span", small ? "pmChip pmSmall" : "pmChip", text);
+  if (style) applyStyle(style, chip);
+  if (title) chip.title = title;
+  return chip;
+}
+
+/**
+ * Builds a small gray (or dark) label, eg for flair.
+ * @param {string} text The label.
+ * @param {string=} extra An extra class, eg "pmDark".
+ * @return {!HTMLSpanElement} The label.
+ */
+function makeTag(text, extra) {
+  return makeEl("span", extra ? "pmTag " + extra : "pmTag", text);
+}
+
+/**
+ * Links a user's name to their page. "[deleted]" (or no name) is not a
+ * real user: it is shown as plain text.
+ * @param {?string} name The user name.
+ * @param {string} className Class for the link or text.
+ * @param {string=} prefix Text shown before the name, eg "u/".
+ * @return {!HTMLElement} The link or text.
+ */
+function userLink(name, className, prefix) {
+  if (!name || name === "[deleted]") {
+    return makeEl("span", className + " pmGone", "[deleted]");
+  }
+  const a = makeLink(`/user/${name}/`, (prefix || "") + name);
+  a.className = className;
+  return a;
+}
+
+/**
+ * Estimates up and down votes from the score and upvote ratio
+ * (up - down = score, up / (up + down) = ratio).
+ * @param {number} score The score.
+ * @param {number} ratio The upvote ratio (0-1).
+ * @return {?{up: number, down: number}} The estimate, or null if the
+ *     numbers don't allow one.
+ */
+function estimateVotes(score, ratio) {
+  if (isNaN(score) || isNaN(ratio) || ratio <= 0.5) return null;
+  if (ratio >= 1) return { up: score, down: 0 };
+  const up = Math.round((score * ratio) / (2 * ratio - 1));
+  return { up, down: up - score };
+}
+
+/**
+ * The header's first line: score, Up%, comments, age, subreddit, author,
+ * flair and other tags, the outside site, and the Tor button.
+ * @return {!HTMLDivElement} The line.
+ */
+function buildSummaryLine() {
+  const line = makeEl("div", "pmLine1");
+  const score = numAttr(postEl, "score");
+  const ratio = numAttr(postEl, "upvote-ratio");
+  const count = numAttr(postEl, "comment-count");
+  const votes = estimateVotes(score, ratio);
+  line.appendChild(
+    makeChip(isNaN(score) ? "?" : fmtFull(score), countStyle(score), "Score")
+  );
+  if (!isNaN(ratio)) {
+    let tip = "Upvote ratio";
+    if (votes) {
+      tip =
+        `Upvoted ${Math.round(ratio * 100)}%: about ${fmtFull(votes.up)} ` +
+        `up, ${fmtFull(votes.down)} down`;
+    }
+    line.appendChild(
+      makeChip(`${Math.round(ratio * 100)}%`, upStyle(ratio), tip)
+    );
+  }
+  if (!isNaN(count)) {
+    line.appendChild(
+      makeChip(`${fmtNum(count)} com`, countStyle(count), "Comments")
+    );
+  }
+  if (!isNaN(postInfo.ageH)) {
+    line.appendChild(
+      makeChip(
+        fmtAge(postInfo.ageH),
+        colorStyle(gradStyle(postInfo.ageH / postAgeScale)),
+        fmtDate(postInfo.ms),
+        true
+      )
+    );
+  }
+  const sub = postEl.getAttribute("subreddit-name");
+  if (sub) {
+    const a = makeLink(doubleSubUrl(`/r/${sub}/`), "r/" + sub);
+    a.className = "pmSub";
+    line.appendChild(a);
+  }
+  line.appendChild(userLink(postInfo.author, "pmAuth", "u/"));
+  const flair = postEl.querySelector("shreddit-post-flair");
+  const flairText = flair ? flair.textContent.replace(/\s+/g, " ").trim() : "";
+  if (flairText) line.appendChild(makeTag(flairText));
+  for (const flag of ["spoiler", "nsfw"]) {
+    if (postEl.hasAttribute(flag)) line.appendChild(makeTag(flag, "pmDark"));
+  }
+  const domain = postEl.getAttribute("domain");
+  const href = postEl.getAttribute("content-href");
+  if (href && isExternalDomain(domain)) {
+    const ext = makeLink(cleanUrl(href), domain);
+    ext.className = "pmExt";
+    ext.title = ext.href;
+    line.appendChild(ext);
+  }
+  line.appendChild(makeEl("span", "pmGrow"));
+  line.appendChild(makeTorButton());
+  return line;
+}
+
+/**
+ * The header's last line: the exact date, estimated votes, average points
+ * per hour, how often the poster replied, and the post type.
+ * @return {!HTMLDivElement} The line.
+ */
+function buildDetailsLine() {
+  const line = makeEl("div", "pmDetails");
+  const parts = [];
+  if (!isNaN(postInfo.ms)) {
+    line.append("Posted ", makeEl("b", "", fmtDate(postInfo.ms)));
+  }
+  const score = numAttr(postEl, "score");
+  const votes = estimateVotes(score, numAttr(postEl, "upvote-ratio"));
+  if (votes) {
+    parts.push(`≈ ${fmtFull(votes.up)} up / ${fmtFull(votes.down)} down`);
+  }
+  if (!isNaN(score) && !isNaN(postInfo.ageH)) {
+    const perHour = Math.round(score / Math.max(postInfo.ageH, 1));
+    parts.push(`${fmtNum(perHour)} pts/h average`);
+  }
+  for (const text of parts) line.append(" · " + text);
+  const op = makeEl("span", "", "");
+  op.id = "pmOpCount";
+  line.append(op);
+  const type = postEl.getAttribute("post-type");
+  if (type) line.append(" · " + type);
+  return line;
+}
+
+/** Updates "OP replied N×" in the details line. */
+function updateOpCount() {
+  const span = document.getElementById("pmOpCount");
+  if (!span || !postInfo.author) return;
+  const n = postComs.filter(
+    (rec) => rec.body.dataset.author === postInfo.author
+  ).length;
+  span.textContent = n ? ` · OP replied ${n}×` : "";
+}
+
+/**
+ * Formats a time as eg "Sun, Nov 30, 2026, 9:32 AM".
+ * @param {number} ms The time, in ms since 1970.
+ * @return {string} The date, or "?" if unknown.
+ */
+function fmtDate(ms) {
+  if (isNaN(ms)) return "?";
+  return new Date(ms).toLocaleString("en-US", {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit"
+  });
+}
+
+/**
+ * Formats a number in full, with commas, eg "1,425".
+ * @param {number} n The number.
+ * @return {string} The number.
+ */
+function fmtFull(n) {
+  return n.toLocaleString("en-US");
 }
 
 /**
@@ -368,34 +627,6 @@ function setDataAttr(el, key, value) {
 }
 
 /**
- * Builds a table cell.
- * @param {!Node|string} content An element to move in, or text.
- * @param {string=} title Optional hover text.
- * @return {!HTMLTableCellElement} The new cell.
- */
-function makeCell(content, title) {
-  const td = document.createElement("td");
-  td.append(content);
-  if (title) td.title = title;
-  return td;
-}
-
-/**
- * Builds the one-row table used for post and comment details.
- * @param {!Array<!HTMLTableCellElement>} cells The cells, in order.
- * @return {!HTMLTableElement} The new table.
- */
-function makeMetaRow(cells) {
-  const table = document.createElement("table");
-  table.className = "metaTab";
-  table
-    .createTBody()
-    .insertRow()
-    .append(...cells);
-  return table;
-}
-
-/**
  * Builds a range slider.
  * @param {{min: number, max: number, step: number, value: number}} opts
  *     The slider's limits and starting value.
@@ -408,6 +639,53 @@ function makeRange({ min, max, step, value }, onInput) {
   Object.assign(range, { min, max, step, value });
   range.addEventListener("input", () => onInput(Number(range.value)));
   return range;
+}
+
+/**
+ * Reads a remembered media size.
+ * @param {!Object} size An entry of mediaSizes.
+ * @return {number} The size in pixels.
+ */
+function savedSize(size) {
+  let saved = NaN;
+  try {
+    saved = Number(localStorage.getItem(size.key));
+  } catch (e) {
+    // Storage blocked: use the default
+  }
+  if (!saved || saved < size.min || saved > size.max) return size.value;
+  return saved;
+}
+
+/**
+ * Adds the media size slider above the content: tile size for a gallery,
+ * otherwise the height of images and videos. Nothing is added for posts
+ * without either.
+ */
+function addMediaBar() {
+  const gallery = contentDiv.querySelector("#newGallery");
+  const media = contentDiv.querySelector("img.pmMedia, .vidDiv video");
+  if (!gallery && !media) return;
+  const size = gallery ? mediaSizes.tile : mediaSizes.height;
+  const range = makeRange(size, (px) => {
+    newSpace.style.setProperty(size.prop, px + "px");
+    range.title = `${size.label} ${px}px`;
+    try {
+      localStorage.setItem(size.key, String(px));
+    } catch (e) {
+      // Storage blocked: the size just isn't remembered
+    }
+  });
+  range.className = "pmWedge";
+  range.value = savedSize(size);
+  range.title = `${size.label} ${range.value}px`;
+  const bar = makeEl("div", "pmMediaBar");
+  bar.append(size.label, range);
+  if (gallery) {
+    const n = gallery.children.length;
+    bar.append(`${n} images · click one for full size`);
+  }
+  contentDiv.before(bar);
 }
 
 /**
@@ -436,14 +714,6 @@ function addVideo(child) {
 function hideApp() {
   const app = document.querySelector("shreddit-app");
   if (app) app.style.display = "none";
-}
-
-function relocateTitle() {
-  const h1 = postEl.querySelector("h1");
-  // Sometimes there appears to be no title? So only wait up to 10 seconds
-  if (!h1 && waitingForTitle++ < 10) return retryLater(relocateTitle, "title");
-  if (h1) infoDiv.appendChild(h1);
-  relocatePostContent();
 }
 
 function relocatePostContent() {
@@ -504,10 +774,20 @@ function relocateByType(post, type) {
   switch (type) {
     case "text":
       // finalizeContentRelocation() moves the text body (or the "removed"
-      // banner) itself
-      return !!post.querySelector(
-        'shreddit-post-text-body, [slot="post-removed-banner"]'
-      );
+      // banner) itself. A post with neither once the page has loaded is
+      // just a title (common on eg AskReddit).
+      if (
+        post.querySelector(
+          'shreddit-post-text-body, [slot="post-removed-banner"]'
+        )
+      ) {
+        return true;
+      }
+      if (document.readyState === "complete") {
+        logX("[3] Reddit Comments II - Title-only text post");
+        return true;
+      }
+      return false;
     case "video": {
       const player = post.querySelector("shreddit-player");
       return !!player && relocatePackagedVideo(player);
@@ -515,7 +795,8 @@ function relocateByType(post, type) {
     case "link":
       return relocateLink(post);
     default:
-      // "image" and "gallery" are handled well by probeForContent()
+      // "image", "gallery" and "customPost" are handled well by
+      // probeForContent()
       return false;
   }
 }
@@ -528,7 +809,7 @@ function relocateByType(post, type) {
  *     loading, false if nothing recognizable was found.
  */
 function probeForContent(post) {
-  const oneimg = document.getElementById("post-image");
+  const oneimg = primaryImage(post);
   if (oneimg) {
     // The post has a single image (retry if its source isn't set yet)
     return relocateSingleImage(oneimg) || "wait";
@@ -549,12 +830,34 @@ function probeForContent(post) {
   const embed = post.querySelector("shreddit-embed");
   if (embed) return relocateEmbeded(embed) || "wait";
 
+  // An interactive app ("customPost"): show its snapshot image
+  const surface = post.querySelector("devvit2-surface");
+  if (surface && relocateAppSnapshot(surface)) return true;
+
   const media = post.querySelector('[slot="post-media-container"]');
   if (media) return relocateAsIs(media);
 
   // Text-only posts: finalizeContentRelocation() moves the text
   if (post.querySelector("shreddit-post-text-body")) return true;
   return false;
+}
+
+/**
+ * Finds the post's main image. On spoiler posts #post-image is a blurred
+ * copy, so the unblurred one Reddit marks as primary media is preferred.
+ * @param {!Element} post The shreddit-post element.
+ * @return {?HTMLImageElement} The image, or null.
+ */
+function primaryImage(post) {
+  const choices = [
+    post.querySelector("img[data-post-media-primary]"),
+    document.getElementById("post-image")
+  ].filter(Boolean);
+  const clear = choices.find((img) => {
+    const src = largestSourceSet(img);
+    return src && !/[?&]blur=/.test(src);
+  });
+  return clear || choices[0] || null;
 }
 
 /**
@@ -582,7 +885,7 @@ function cleanUrl(href) {
  * @return {boolean} True if handled.
  */
 function relocateLink(post) {
-  const img = document.getElementById("post-image");
+  const img = primaryImage(post);
   if (img && relocateSingleImage(img)) return true;
   const href = post.getAttribute("content-href");
   if (!href) return false;
@@ -590,9 +893,44 @@ function relocateLink(post) {
   return true;
 }
 
+/**
+ * Shows the snapshot image of an interactive app post (Devvit), from the
+ * `init` JSON of its surface element. The app itself only runs inside
+ * Reddit's page.
+ * @param {!Element} surface The devvit2-surface element.
+ * @return {boolean} True if a snapshot was shown.
+ */
+function relocateAppSnapshot(surface) {
+  let init;
+  try {
+    init = JSON.parse(surface.getAttribute("init") || "{}");
+  } catch (e) {
+    logX("[x] Reddit Comments II - Unreadable app post data");
+    return false;
+  }
+  const src = init.postStyles && init.postStyles.shareImageUrl;
+  if (!src) return false;
+  logX("[3] Reddit Comments II - Content type: App post snapshot");
+  const a = makeLink(src, "");
+  const img = makeEl("img", "pmMedia");
+  img.src = src;
+  img.alt = "Snapshot of the app";
+  a.appendChild(img);
+  const name = init.appName ? ` ("${init.appName}")` : "";
+  const note = makeEl(
+    "div",
+    "contentNote",
+    `Interactive app post${name}: showing its snapshot image. ` +
+      "The app itself only runs in Reddit's own page."
+  );
+  contentDiv.append(a, note);
+  return true;
+}
+
 function finalizeContentRelocation() {
   relocatePostText();
   clearPost();
+  addMediaBar();
   relocateComments();
   return true;
 }
@@ -623,12 +961,7 @@ function lrgSrcMthd(srcset) {
 
 function relocateGallery(gc) {
   logX("[3] Reddit Comments II - Content type: Image gallery");
-  // A slider to control the size of the tiles
-  const range = makeRange(
-    { min: 200, max: 600, step: 50, value: 200 },
-    resizeTiles
-  );
-  // The gallery container
+  // The gallery container (addMediaBar() adds the tile size slider)
   const div = document.createElement("div");
   div.id = "newGallery";
   // Each individual picture. Build the tiles before adding anything to the
@@ -646,7 +979,6 @@ function relocateGallery(gc) {
     const image = document.createElement("img");
     image.src = src;
     image.alt = "Image " + (tiles.length + 1);
-    //image.loading = "lazy";
     tile.appendChild(imgA);
     imgA.appendChild(image);
     tiles.push(tile);
@@ -656,7 +988,7 @@ function relocateGallery(gc) {
     return false;
   }
   div.append(...tiles);
-  contentDiv.append(range, div);
+  contentDiv.append(div);
   return true;
 }
 
@@ -698,10 +1030,7 @@ function relocateVideo(player) {
     logX("[3] Reddit Comments II - Adding full Reddit video player");
     addVideo(player);
     // Slam in some explicit styles, since our CSS won't pass the shadow root
-    //vid.style.setProperty("max-width", "600px", "important");
-    //vid.style.setProperty("max-height", "600px", "important");
     vid.style.setProperty("width", "auto", "important");
-    //vid.style.setProperty("height", "auto", "important");
     vid.style.setProperty("object-fit", "contain", "important");
     vid.style.setProperty("display", "block", "important");
   } else {
@@ -714,7 +1043,8 @@ function relocateVideo(player) {
 }
 
 /**
- * Builds a plain video element.
+ * Builds a plain video element. Its size comes from the styles (the media
+ * height slider).
  * @param {string} src The video file URL.
  * @param {?string} poster Optional preview image URL.
  * @return {!HTMLVideoElement} The new video element.
@@ -724,7 +1054,6 @@ function makeVideoTag(src, poster) {
   newVid.controls = true;
   newVid.muted = true;
   newVid.preload = "auto";
-  newVid.width = 640;
   if (poster) newVid.poster = poster;
   const vidSrc = document.createElement("source");
   vidSrc.src = src;
@@ -807,11 +1136,7 @@ function relocateSingleImage(img) {
   contentDiv.appendChild(imgA);
   const newImg = document.createElement("img");
   newImg.src = src;
-  Object.assign(newImg.style, {
-    objectFit: "contain",
-    maxWidth: "600px",
-    maxHeight: "600px"
-  });
+  newImg.className = "pmMedia";
   imgA.appendChild(newImg);
   return true;
 }
@@ -843,21 +1168,15 @@ function relocatePostText() {
   return false;
 }
 
+/** Builds the comment bar and areas, then files the comments in the page. */
 function relocateComments() {
-  commentDiv = document.createElement("div");
-  contentDiv.appendChild(commentDiv);
-  const range = makeRange(
-    { min: 10, max: 100, step: 10, value: 10 },
-    filterComments
-  );
-  range.id = comRangeFilter;
-  const rangeNote = document.createElement("span");
-  rangeNote.className = "rangeNote";
-  commentDiv.append(range, rangeNote);
+  newSpace.appendChild(buildCommentBar());
+  commentDiv = makeEl("div", "cmtList");
+  commentDiv.id = "commentDiv";
   // Holds Reddit's "load more comments" element below our comments
   moreDiv = document.createElement("div");
   moreDiv.id = "moreDiv";
-  contentDiv.appendChild(moreDiv);
+  newSpace.append(commentDiv, moreDiv);
   // Rescan whenever anything is added to the page: comments arrive with the
   // page, from the "load more comments" element, and from "more replies"
   new MutationObserver(scheduleScan).observe(document.body, {
@@ -865,6 +1184,198 @@ function relocateComments() {
     subtree: true
   });
   scanComments();
+}
+
+/**
+ * Builds a row of buttons of which one is chosen, eg sort orders.
+ * @param {!Array<!Array<string>>} choices [value, label] pairs.
+ * @param {string} current The value chosen at first.
+ * @param {function(string)} onPick Called with the value picked.
+ * @return {!HTMLSpanElement} The buttons.
+ */
+function makeSeg(choices, current, onPick) {
+  const box = makeEl("span", "pmSeg");
+  /* jshint loopfunc: true */
+  for (const [value, label] of choices) {
+    const b = makeEl("button", value === current ? "pmOn" : "", label);
+    b.type = "button";
+    b.addEventListener("click", () => {
+      for (const x of box.children) x.classList.remove("pmOn");
+      b.classList.add("pmOn");
+      onPick(value);
+    });
+    box.appendChild(b);
+  }
+  return box;
+}
+
+/**
+ * Builds a labelled group for the comment bar.
+ * @param {string} label The label.
+ * @param {...!Node} kids What follows the label.
+ * @return {!HTMLSpanElement} The group.
+ */
+function barGroup(label, ...kids) {
+  const g = makeEl("span", "pmGroup", label + " ");
+  g.append(...kids);
+  return g;
+}
+
+/**
+ * The sticky bar above the comments: score chart filter, how parents of
+ * shown comments look, sort order, collapse all, the count shown, and the
+ * post title (to keep it in view while reading).
+ * @return {!HTMLDivElement} The bar.
+ */
+function buildCommentBar() {
+  const bar = makeEl("div");
+  bar.id = "pmComBar";
+  const histo = makeEl("span");
+  histo.id = "pmHisto";
+  histo.title = "Click a bar: show comments scoring at least that much";
+  const all = makeEl("span", "pmAll", "all");
+  all.title = "Show every comment";
+  all.addEventListener("click", () => setComThreshold(-Infinity));
+  const parents = makeSeg(
+    [
+      ["dim", "dim"],
+      ["hide", "hide"]
+    ],
+    comView.parents,
+    (v) => {
+      comView.parents = v;
+      applyComFilter();
+    }
+  );
+  parents.title =
+    "How a comment below the cutoff looks when it has replies above it";
+  const sort = makeSeg(
+    [
+      ["top", "top"],
+      ["page", "Reddit"],
+      ["new", "new"],
+      ["old", "old"]
+    ],
+    comView.sort,
+    (v) => {
+      comView.sort = v;
+      sortComments();
+    }
+  );
+  const collapse = makeEl("button", "pmBtn", "collapse all");
+  collapse.type = "button";
+  collapse.addEventListener("click", () => {
+    const close = collapse.textContent === "collapse all";
+    for (const rec of postComs) {
+      if (!rec.parent) setCollapsed(rec, close);
+    }
+    collapse.textContent = close ? "expand all" : "collapse all";
+  });
+  const note = makeEl("span", "pmNote");
+  note.id = "pmComNote";
+  const pin = makeEl("span", "pmPin", postEl.getAttribute("post-title") || "");
+  bar.append(
+    makeEl("b", "", "Comments"),
+    barGroup("Score", histo, all),
+    barGroup("Parents", parents),
+    barGroup("Sort", sort),
+    collapse,
+    note,
+    pin
+  );
+  return bar;
+}
+
+/**
+ * Shows only comments scoring at least this much (and their parents).
+ * @param {number} thresh The lowest score shown; -Infinity for all.
+ */
+function setComThreshold(thresh) {
+  comView.thresh = thresh;
+  applyComFilter();
+}
+
+/**
+ * Hides comments below the score cutoff. A hidden comment whose replies
+ * are shown stays as context: dimmed, or (with "hide") just its rail.
+ */
+function applyComFilter() {
+  const keep = new Set(postComs.filter((rec) => rec.score >= comView.thresh));
+  const context = new Set();
+  for (const rec of keep) {
+    for (let p = rec.parent; p && !keep.has(p); p = p.parent) context.add(p);
+  }
+  const dim = comView.parents === "dim";
+  for (const rec of postComs) {
+    const shown = keep.has(rec);
+    const ctx = context.has(rec);
+    rec.el.classList.toggle("cmtOut", !shown && !ctx);
+    rec.el.classList.toggle("cmtDim", ctx && dim);
+    rec.el.classList.toggle("cmtBare", ctx && !dim);
+  }
+  const note = document.getElementById("pmComNote");
+  if (note) {
+    const cut = comView.thresh > -Infinity;
+    note.textContent =
+      `${keep.size} of ${postComs.length} comments` +
+      (cut ? ` (≥ ${fmtFull(comView.thresh)} pts)` : "");
+  }
+  updateHistogram();
+}
+
+/**
+ * Redraws the score chart: one bar per comment ranked by score, or
+ * histoBars bars of equal shares when there are more. Bar height follows
+ * the score (log scale), color the score tier.
+ */
+function updateHistogram() {
+  const histo = document.getElementById("pmHisto");
+  if (!histo) return;
+  const ranked = postComs.map((rec) => rec.score).sort((a, b) => b - a);
+  const n = ranked.length;
+  const nb = Math.min(n, histoBars);
+  const logMax = Math.log10(Math.max(2, ranked[0] || 2)) + 0.3;
+  const bars = [];
+  /* jshint loopfunc: true */
+  for (let b = 0; b < nb; b++) {
+    const rank = Math.floor(((b + 1) * n) / nb);
+    const score = ranked[rank - 1];
+    const bar = makeEl("span");
+    const ht = 2 + (20 * Math.log10(Math.max(1, score) + 1)) / logMax;
+    bar.style.height = ht + "px";
+    bar.style.backgroundColor = countStyle(score).backgroundColor || "#ccc";
+    bar.title = `Top ${rank}: ≥ ${fmtFull(score)} points`;
+    if (score < comView.thresh) bar.classList.add("pmOut");
+    bar.addEventListener("click", () => setComThreshold(score));
+    bars.push(bar);
+  }
+  histo.replaceChildren(...bars);
+}
+
+/**
+ * Orders each comment's replies (and the top-level comments) by the
+ * chosen sort. Uses the CSS `order` property, so nothing moves in the
+ * page: moving Reddit's reply loaders could disturb them.
+ */
+function sortComments() {
+  const keys = {
+    top: (a, b) => b.score - a.score || a.order - b.order,
+    page: (a, b) => a.order - b.order,
+    new: (a, b) => b.ms - a.ms,
+    old: (a, b) => a.ms - b.ms
+  };
+  const byList = new Map();
+  for (const rec of postComs) {
+    const list = rec.parent ? rec.parent.kids : commentDiv;
+    if (!byList.has(list)) byList.set(list, []);
+    byList.get(list).push(rec);
+  }
+  for (const recs of byList.values()) {
+    recs.sort(keys[comView.sort]);
+    recs.forEach((rec, i) => {
+      rec.el.style.order = String(i);
+    });
+  }
 }
 
 /**
@@ -886,23 +1397,6 @@ function batchCalls(fn, ms) {
   };
 }
 
-function filterComments() {
-  // Function supporting slider on New Reddit pages
-  const range = document.getElementById(comRangeFilter);
-  if (!range) return -1;
-  const x = Number(range.value);
-  if (!x) return -1;
-  coms.sort((a, b) => b.score - a.score);
-  const numCom = coms.length;
-  // At least 10, but never more than there are
-  const cutoff = Math.min(Math.max(Math.round((numCom * x) / 100), 10), numCom);
-  coms.forEach(({ el }, i) => {
-    el.style.display = i >= cutoff ? "none" : "";
-  });
-  range.nextElementSibling.textContent = `Showing top ${cutoff} of ${numCom} comments`;
-  return cutoff;
-}
-
 /**
  * One pass over the page: relocates any comments not yet handled, keeps
  * Reddit's "load more comments" element visible, and hides Reddit's app.
@@ -919,7 +1413,9 @@ function scanComments() {
     logX(
       `[+] Reddit Comments - Relocated ${moved} of ${found.length} comments`
     );
-    filterComments();
+    sortComments();
+    applyComFilter();
+    updateOpCount();
   }
   // Reddit loads the next batch of comments when this element scrolls into
   // view, which never happens while the app is hidden. Show it below ours.
@@ -944,6 +1440,16 @@ function scanComments() {
   }
 }
 
+/**
+ * Rebuilds one comment in our layout and files it under its parent:
+ *   div.cmt (--rail: its depth's color)
+ *     div.cmtBody[data-author]: header row and text
+ *     div.cmtKids: its replies, then its "N more replies" loader
+ * data-author is on the body only, so the user style's author rules hide
+ * the comment but not the replies to it.
+ * @param {!Element} com The shreddit-comment element.
+ * @return {boolean} True if it was relocated.
+ */
 function moveOneComment(com) {
   if (!com || doneComs.has(com)) return false;
 
@@ -955,82 +1461,124 @@ function moveOneComment(com) {
     markDone(com);
     return false;
   }
-  // The outer div will be used for nesting replies
-  const comOuter = document.createElement("div");
-  comOuter.className = "newCom";
-  comLookup.set(comID, comOuter);
-  // The div inside it will have content for this specific comment
-  const comDiv = document.createElement("div");
-  comOuter.appendChild(comDiv);
-
-  // Small table to hold information about poster
-  const cells = [];
-
-  // Upvotes
-  const val = com.getAttribute("score");
-  const ptInfo = scoreToStyle(val);
-  const numTD = makeCell(val || "?", "Score");
-  applyStyle(ptInfo.style, numTD);
-  cells.push(numTD);
-  coms.push({ el: comDiv, score: ptInfo.value });
-
-  // Author
-  const authName = com.getAttribute("author");
-  const auth = com.querySelector('[noun="comment_author"]');
-  const authTD = makeCell(auth || authName || "?");
-  // Highlight OP
-  if (authName && authName === opAuthor) authTD.className = "opauthor";
-  cells.push(authTD);
+  const author = com.getAttribute("author") || "";
+  const score = numAttr(com, "score");
+  const rec = {
+    el: makeEl("div", "cmt"),
+    body: makeEl("div", "cmtBody"),
+    kids: makeEl("div", "cmtKids"),
+    score: isNaN(score) ? 0 : score,
+    order: postComs.length,
+    ms: parseStamp(com.getAttribute("created") || ""),
+    parent: null
+  };
+  comLookup.set(comID, rec);
+  const depth = Number(com.getAttribute("depth")) || 0;
+  rec.el.style.setProperty("--rail", railColors[depth % railColors.length]);
   // Lets the div[data-author] rules in Reddit.user.css match this comment
-  setDataAttr(comDiv, "author", authName);
+  setDataAttr(rec.body, "author", author);
+  rec.body.appendChild(buildCommentHead(rec, author, score));
 
-  // Posting date (some comments, eg deleted ones, may have none)
-  const dt = com.querySelector("faceplate-timeago");
-  if (dt) cells.push(makeCell(dt));
+  // The comment text
+  const text = makeEl("div", "cmtText");
+  const comVal = com.querySelector('[slot="comment"]');
+  const kid1 = comVal && comVal.firstElementChild;
+  if (kid1) {
+    // Skip Reddit's intermediate div and take everything inside it
+    while (kid1.firstChild) text.appendChild(kid1.firstChild);
+  } else {
+    // Deleted and removed comments come without text
+    text.appendChild(makeEl("i", "pmGone", "[deleted]"));
+  }
+  rec.body.appendChild(text);
 
-  // Replies not loaded yet ("N more replies")
+  // Replies not loaded yet ("N more replies"), below the loaded ones
   const moreReplies = findMoreReplies(com);
   if (moreReplies) {
-    const td = makeCell(moreReplies, "Load more replies");
-    td.className = "moreReplies";
-    cells.push(td);
+    const box = makeEl("div", "moreReplies");
+    box.title = "Load more replies";
+    box.appendChild(moreReplies);
+    rec.kids.appendChild(box);
   }
-  comDiv.appendChild(makeMetaRow(cells));
-
-  // Get the actual comment body
-  const bodDiv = document.createElement("div");
-  bodDiv.className = "commentBody";
-  comDiv.appendChild(bodDiv);
-  const comVal = com.querySelector('[slot="comment"]');
-  if (comVal) {
-    const kid1 = comVal.firstElementChild;
-    if (kid1) {
-      // Looks like there's an intermediate div? Let's ignore that
-      // and grab everything inside it
-      while (kid1.firstChild) {
-        bodDiv.appendChild(kid1.firstChild);
-      }
-    }
-  } else {
-    logX(`[x] Reddit Comments - Failed to identify comment text: ${comID}`);
-  }
+  // Clicking the rail itself (not a reply) folds the comment
+  rec.kids.addEventListener("click", (e) => {
+    if (e.target === rec.kids) setCollapsed(rec, true);
+  });
+  rec.el.append(rec.body, rec.kids);
 
   // Where should we attach this comment? Does it have a parent?
-  let par = commentDiv;
+  let list = commentDiv;
   const parID = com.getAttribute("parentid");
   if (parID) {
     // A parent is mentioned. It should already have been dealt with
     if (comLookup.has(parID)) {
-      par = comLookup.get(parID);
+      rec.parent = comLookup.get(parID);
+      list = rec.parent.kids;
     } else {
       logX(
         `[x] Reddit Comments - Comment ${comID} could not find parent ${parID}`
       );
     }
   }
-  par.appendChild(comOuter);
+  list.appendChild(rec.el);
+  postComs.push(rec);
   markDone(com);
   return true;
+}
+
+/**
+ * Builds a comment's header row: fold toggle, score, author (OP marked),
+ * and how long after the post it came.
+ * @param {!Object} rec The comment's record.
+ * @param {string} author The author's name.
+ * @param {number} score The score, or NaN if hidden.
+ * @return {!HTMLDivElement} The row.
+ */
+function buildCommentHead(rec, author, score) {
+  const head = makeEl("div", "cmtHead");
+  const tog = makeEl("span", "cmtTog", "▾");
+  tog.title = "Fold";
+  tog.addEventListener("click", () =>
+    setCollapsed(rec, !rec.el.classList.contains("cmtClosed"))
+  );
+  head.append(
+    tog,
+    makeChip(isNaN(score) ? "?" : fmtFull(score), countStyle(score), "Score"),
+    userLink(author, "cmtAuth")
+  );
+  if (author && author === postInfo.author && author !== "[deleted]") {
+    head.appendChild(makeTag("OP", "pmOp"));
+  }
+  if (!isNaN(rec.ms)) {
+    // Colored by when in the post's life it came: red early, blue late
+    const afterH = (rec.ms - postInfo.ms) / 3.6e6;
+    const ageH = (Date.now() - rec.ms) / 3.6e6;
+    head.appendChild(
+      makeChip(
+        "+" + fmtAge(afterH),
+        colorStyle(gradStyle(afterH / Math.max(postInfo.ageH, 1))),
+        `${fmtDate(rec.ms)} (${fmtAge(ageH)} ago), ` +
+          `${fmtAge(afterH)} after the post`,
+        true
+      )
+    );
+  }
+  head.appendChild(makeEl("span", "cmtHidden"));
+  return head;
+}
+
+/**
+ * Folds or unfolds a comment: its text and replies hide, and its header
+ * says how many replies are hidden.
+ * @param {!Object} rec The comment's record.
+ * @param {boolean} closed Whether to fold it.
+ */
+function setCollapsed(rec, closed) {
+  rec.el.classList.toggle("cmtClosed", closed);
+  rec.body.querySelector(".cmtTog").textContent = closed ? "▸" : "▾";
+  const n = rec.kids.querySelectorAll(".cmt").length;
+  rec.body.querySelector(".cmtHidden").textContent =
+    closed && n ? `(${n} ${n === 1 ? "reply" : "replies"} hidden)` : "";
 }
 
 /**
@@ -1908,15 +2456,26 @@ function postTypeLabel(type) {
  * @return {number} The age in hours, or NaN if unreadable.
  */
 function postAgeHours(stamp) {
+  return (Date.now() - parseStamp(stamp)) / 3.6e6;
+}
+
+/**
+ * Reads one of Reddit's timestamps.
+ * @param {string} stamp eg "2026-12-11T22:37:22.540000+0000".
+ * @return {number} The time in ms since 1970, or NaN if unreadable.
+ */
+function parseStamp(stamp) {
   // Trim to milliseconds and add the colon to the offset, for Date.parse
   const iso = stamp
     .replace(/(\.\d{3})\d*/, "$1")
     .replace(/([+-]\d\d)(\d\d)$/, "$1:$2");
-  return (Date.now() - Date.parse(iso)) / 3.6e6;
+  return Date.parse(iso);
 }
 
 /**
- * Formats an age compactly, eg "45m", "18h", "3d".
+ * Formats an age compactly, eg "45m", "18h", "3d", "4.3mon", "2.6yr".
+ * Past 90 days it counts months (365/12 days each), and from 12 months
+ * years, both to two significant figures.
  * @param {number} hours The age in hours.
  * @return {string} The age.
  */
@@ -1924,7 +2483,12 @@ function fmtAge(hours) {
   if (isNaN(hours)) return "?";
   if (hours < 1) return Math.max(1, Math.round(hours * 60)) + "m";
   if (hours < 48) return Math.round(hours) + "h";
-  return Math.round(hours / 24) + "d";
+  const days = hours / 24;
+  if (days <= 90) return Math.round(days) + "d";
+  // Rounded first, so eg 11.97 months shows as "1.0yr", not "12mon"
+  const months = (days / (365 / 12)).toPrecision(2);
+  if (Number(months) < 12) return months + "mon";
+  return Math.max(days / 365, 1).toPrecision(2) + "yr";
 }
 
 /**
@@ -2612,58 +3176,186 @@ function basicHyperlinks() {
   logX(`  Sanitized ${cleaned} hyperlinks`);
 }
 
+/** Adds the post page's styles. */
 function setStyles() {
   const style = document.createElement("style");
 
   style.textContent = `
-    #newGallery {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 12px;
+    #newSpace {
+        max-width: 1100px; margin: 0 auto; padding: 0 12px 40px;
+        position: relative; z-index: 3;
+        background: white; color: #1a1a1a;
+        font: 14px/1.4 system-ui, sans-serif;
     }
+    #newSpace a { color: #1a4fb5; text-decoration: none; }
+    #newSpace a:hover { text-decoration: underline; }
 
-    .singleImage {
-        max-width: 600px ! important;
-        max-height: 600px ! important;
-        width: auto;
-        height: auto;
-        object-fit: contain;
+    /* Small pieces: chips (numbers), tags (flair), buttons */
+    .pmChip {
+        display: inline-block; padding: 0 5px; border-radius: 3px;
+        font-size: 12px; font-weight: 600; line-height: 18px;
+        white-space: nowrap; font-variant-numeric: tabular-nums;
     }
+    .pmChip.pmSmall {
+        font-size: 10px; font-weight: 400; line-height: 14px; padding: 0 3px;
+    }
+    .pmTag {
+        display: inline-block; font-size: 10px; font-weight: 700;
+        padding: 0 5px; border-radius: 3px; line-height: 16px;
+        background: #e8e8e8; color: #444; white-space: nowrap;
+    }
+    .pmTag.pmDark { background: #444; color: white; }
+    .pmTag.pmOp { background: cyan; color: black; }
+    .pmGone { color: #999 ! important; font-style: italic; }
+    #newSpace .pmExt {
+        display: inline-block; max-width: 160px; overflow: hidden;
+        text-overflow: ellipsis; white-space: nowrap;
+        border: 1px solid #bbb; border-radius: 3px; padding: 0 6px;
+        font-size: 11px; line-height: 17px; color: #333; background: #f7f7f7;
+    }
+    #newSpace .pmExt:hover { text-decoration: none; border-color: #777; }
+    .pmGrow { flex: 1; }
+
+    /* Header */
+    #pmHead { padding: 10px 0 6px; }
+    .pmLine1 {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+        font-size: 12px;
+    }
+    #newSpace .pmSub { font-weight: 600; color: #2a7a46; }
+    #newSpace .pmAuth { color: #666; }
+    #newSpace .pmTitle {
+        font-size: 21px; line-height: 1.25; margin: 6px 0 2px;
+        font-weight: 650; color: #1a1a1a;
+    }
+    .pmDetails { font-size: 11px; color: #888; }
+    .pmDetails b { color: #555; font-weight: 600; }
+
+    /* Content, and the media size slider */
+    .pmMediaBar {
+        display: flex; gap: 10px; align-items: center;
+        font-size: 11px; color: #777; margin: 4px 0;
+    }
+    #contentDiv { margin: 6px 0 12px; }
+    .pmMedia {
+        display: block; max-width: 100%; max-height: var(--pmMediaH);
+        width: auto; height: auto; object-fit: contain;
+    }
+    .vidDiv video {
+        display: block; max-width: 100%; max-height: var(--pmMediaH);
+        width: auto; height: auto; object-fit: contain; background: black;
+    }
+    #newGallery { display: flex; flex-wrap: wrap; gap: 6px; }
+    .tilesz { width: var(--pmTile); height: var(--pmTile); }
     .tile {
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        overflow: hidden;
-        background: #eee;
+        display: flex; align-items: center; justify-content: center;
+        overflow: hidden; background: #eee;
+    }
+    .tile img {
+        max-width: 100%; max-height: 100%; object-fit: contain;
+        display: block; margin-bottom: unset ! important;
+    }
+    .contentNote {
+        color: #8a6d3b; font-style: italic; font-size: 12px;
+        padding: 4px 8px; margin: 4px 0;
+        border: 1px dashed tan; width: max-content; max-width: 100%;
+    }
+    /* Right-triangle slider: a wedge, thin on the left */
+    .pmWedge {
+        -moz-appearance: none; -webkit-appearance: none; appearance: none;
+        width: 90px; height: 16px; margin: 0; cursor: ew-resize;
+        background: linear-gradient(to top left, #9aa0a8 50%, transparent 50%);
+    }
+    .pmWedge::-moz-range-track { background: transparent; }
+    .pmWedge::-moz-range-thumb {
+        width: 4px; height: 18px; border: 1px solid #333; border-radius: 1px;
+        background: white;
+    }
+    .pmWedge::-webkit-slider-thumb {
+        -webkit-appearance: none; width: 6px; height: 18px;
+        border: 1px solid #333; border-radius: 1px; background: white;
     }
 
-    .tile img {
-        max-width: 100%;
-        max-height: 100%;
-        object-fit: contain;
-        display: block;
-        margin-bottom: unset ! important;
+    /* Comment bar */
+    #pmComBar {
+        position: sticky; top: 0; z-index: 5;
+        display: flex; align-items: center; gap: 12px; white-space: nowrap;
+        padding: 4px 8px; margin-bottom: 6px; font-size: 12px;
+        background: #fafafa; border: 1px solid #e2e2e2; border-radius: 4px;
     }
-    .newCom {
-       margin-left: 10px;
-       border-left: 1px solid gray;
-       border-top: 1px solid gray;
+    .pmGroup { display: inline-flex; align-items: center; gap: 3px; }
+    #pmHisto {
+        display: inline-flex; align-items: flex-end; gap: 1px; height: 22px;
+        padding: 0 2px; border-bottom: 1px solid #bbb; cursor: crosshair;
     }
-    .metaTab { width: max-content; white-space: nowrap; }
-    table { margin-bottom: unset ! important; }
-    tbody { line-height: unset ! important; }
-    td { padding: 3px ! important; }
-    
-    .contentNote {
-       color: tan;
-       font-style: italic;
-       padding: 6px;
-       border: 1px dashed tan;
-       width: max-content;
+    #pmHisto span {
+        width: 5px; min-height: 2px; border-radius: 1px 1px 0 0;
+        outline: 1px solid rgba(0, 0, 0, 0.12); outline-offset: -1px;
     }
-    /* "N more replies": small, plain text, no icon */
+    #pmHisto span.pmOut { opacity: 0.25; }
+    .pmAll { font-size: 11px; color: #555; cursor: pointer; }
+    .pmAll:hover { text-decoration: underline; }
+    .pmSeg {
+        display: inline-flex; border: 1px solid #bbb; border-radius: 3px;
+        overflow: hidden;
+    }
+    /* Reddit styles every button: start from nothing */
+    .pmSeg button, .pmBtn { all: unset; }
+    .pmSeg button, .pmBtn {
+        font: inherit; font-size: 12px; line-height: 18px; padding: 0 7px;
+        border: 0; border-right: 1px solid #ddd; background: white;
+        color: #1a1a1a; cursor: pointer;
+    }
+    .pmSeg button:last-child { border-right: 0; }
+    .pmSeg button.pmOn { background: #333; color: white; }
+    .pmBtn { border: 1px solid #bbb; border-radius: 3px; }
+    .pmNote { color: #888; }
+    .pmPin {
+        flex: 1 1 0; min-width: 0; text-align: right; color: #555;
+        font-size: 11px; overflow: hidden; text-overflow: ellipsis;
+    }
+
+    /* Comments: replies hang from a rail in their parent's depth color.
+       Lists are flex columns so sorting can use "order" (see
+       sortComments) */
+    #commentDiv, .cmtKids { display: flex; flex-direction: column; }
+    #commentDiv > .cmt {
+        border-top: 1px solid #eee; padding-top: 5px; margin-top: 5px;
+    }
+    .cmtKids {
+        margin-left: 9px; padding-left: 10px;
+        border-left: 2px solid var(--rail); cursor: pointer;
+    }
+    .cmtKids > * { cursor: auto; }
+    .cmtKids:empty { display: none; }
+    .cmtHead {
+        display: flex; align-items: center; gap: 6px;
+        font-size: 12px; line-height: 20px;
+    }
+    .cmtTog {
+        width: 14px; color: #999; cursor: pointer; text-align: center;
+        font-size: 10px; user-select: none;
+    }
+    .cmtTog:hover { color: black; }
+    #newSpace .cmtAuth { font-weight: 600; color: #444; }
+    .cmtHidden { color: #999; font-size: 11px; }
+    .cmtText { margin: 1px 0 4px 20px; max-width: 820px; }
+    .cmtText p { margin: 0 0 0.45em; }
+    .cmtText p:last-child { margin-bottom: 0; }
+    .cmtText blockquote {
+        margin: 0.3em 0; padding-left: 8px; border-left: 3px solid #ccc;
+        color: #555;
+    }
+    .cmtClosed > .cmtBody .cmtText, .cmtClosed > .cmtKids { display: none; }
+    .cmtClosed > .cmtBody .cmtHead { opacity: 0.7; }
+    .cmtOut { display: none ! important; }
+    .cmtDim > .cmtBody { opacity: 0.45; }
+    .cmtBare > .cmtBody { display: none; }
+
+    /* "N more replies": small, plain text, no icon, after the replies */
+    .moreReplies { order: 99999; }
     .moreReplies, .moreReplies button {
-       font-size: 0.8em ! important;
+       font-size: 11px ! important;
        color: gray ! important;
        min-height: unset ! important;
        padding: 0 ! important;
@@ -2671,36 +3363,6 @@ function setStyles() {
     }
     .moreReplies button:hover { text-decoration: underline; }
     .moreReplies svg { display: none ! important; }
-    .rangeNote {
-       color: tan;
-       font-style: italic;
-       font-size: 0.6em;
-    }
-    .vidDiv {
-        max-width: 600px ! important;
-        max-height: 600px ! important;
-        width: auto;
-        height: auto;
-    }
-    .vidDiv video {
-        max-width: 600px;
-        max-height: 600px;
-        object-fit: contain;
-        display: block;
-        width: 100%;
-        height: auto;
-    }
-    .opauthor { background-color: cyan; }
    `;
   document.head.appendChild(style);
-  // Tile size will be dynamically controlled with a slider using function below
-  const tileSize = document.createElement("style");
-  tileSize.id = "tileSize";
-  tileSize.textContent = ".tilesz { width: 200px; height: 200px; }";
-  document.head.appendChild(tileSize);
-}
-
-function resizeTiles(sz) {
-  const tileStyles = document.querySelector("#tileSize");
-  tileStyles.textContent = `.tilesz { width: ${sz}px; height: ${sz}px; }`;
 }
