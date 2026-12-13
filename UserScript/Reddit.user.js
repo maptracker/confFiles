@@ -22,7 +22,7 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.6
+// @version       1.6.1
 // @grant         GM_openInTab
 // ==/UserScript==
 
@@ -1088,6 +1088,62 @@ function relocatePackagedVideo(player) {
   return true;
 }
 
+/**
+ * Picks a player's video file: the tallest MP4 in `packaged-media-json`,
+ * else its `src` attribute, else its first source child.
+ * @param {!Element} player The shreddit-player element.
+ * @return {?string} The video URL, or null.
+ */
+function playerVideoUrl(player) {
+  const json = player.getAttribute("packaged-media-json");
+  if (json) {
+    try {
+      const perms = JSON.parse(json).playbackMp4s.permutations;
+      if (perms && perms.length) {
+        return perms.reduce((a, b) =>
+          b.source.dimensions.height > a.source.dimensions.height ? b : a
+        ).source.url;
+      }
+    } catch (e) {
+      logX("[x] Reddit Comments - Unreadable packaged-media-json");
+    }
+  }
+  const src = player.querySelector("source[src]");
+  return player.getAttribute("src") || (src && src.getAttribute("src"));
+}
+
+/**
+ * Replaces each Reddit player in a comment's text with a plain video tag,
+ * dropping everything Reddit wraps around it (figure, link, sizing divs,
+ * loaders). A figure's caption, if any, is kept below the video. Players
+ * marked `gif` loop and play on their own, muted.
+ * @param {!Element} text The comment's text div.
+ */
+function plainCommentVideos(text) {
+  for (const player of text.querySelectorAll(
+    "shreddit-player, shreddit-player-2"
+  )) {
+    const url = playerVideoUrl(player);
+    if (!url) {
+      logX("[x] Reddit Comments - Comment video without a source");
+      continue;
+    }
+    const vid = makeVideoTag(url, player.getAttribute("poster"));
+    vid.className = "cmtVid";
+    vid.preload = "metadata";
+    if (player.hasAttribute("gif")) {
+      vid.loop = true;
+      vid.autoplay = true;
+    }
+    // The outermost wrapper still inside the comment text
+    let outer = player.closest("figure") || player.closest("a") || player;
+    if (!text.contains(outer) || outer === text) outer = player;
+    const cap = outer.querySelector("figcaption");
+    outer.replaceWith(vid);
+    if (cap) vid.after(makeEl("div", "cmtVidCap", cap.textContent.trim()));
+  }
+}
+
 function relocateLightbox(lightbox) {
   if (!lightbox) return false;
   logX("[3] Reddit Comments II - Content type: Basic Lightbox");
@@ -1490,6 +1546,8 @@ function moveOneComment(com) {
     // Deleted and removed comments come without text
     text.appendChild(makeEl("i", "pmGone", "[deleted]"));
   }
+  plainCommentVideos(text);
+  sanitizeLinks(text);
   rec.body.appendChild(text);
 
   // Replies not loaded yet ("N more replies"), below the loaded ones
@@ -3368,16 +3426,29 @@ function makeTorButton() {
   return but;
 }
 
+/**
+ * Cleans every link on the page once (see sanitizeLinks()). Comments loaded
+ * later are cleaned as moveOneComment() relocates them.
+ */
 function basicHyperlinks() {
-  // Reddit adds an event that intercepts external events
-  // This provides no user value, and can slow down access to the other site
-  // StackExchange suggests easiest fix is just to clone the node
-  //   https://stackoverflow.com/a/4386514
+  logX("Scanning hyperlinks to remove click intercept");
+  const cleaned = sanitizeLinks(document);
+  logX(`  Sanitized ${cleaned} hyperlinks`);
+}
 
+/**
+ * Cleans the links inside an element. Reddit intercepts clicks on links to
+ * other sites, which adds nothing and can slow down reaching the other
+ * site. Each such link is replaced with a copy without Reddit's attributes
+ * (https://stackoverflow.com/a/4386514). Links to comment pages on Reddit
+ * get sort=top unless they set a sort already.
+ * @param {!ParentNode} root The element (or document) to search.
+ * @return {number} How many outside links were replaced.
+ */
+function sanitizeLinks(root) {
   const myDomain = window.location.hostname;
   // A static list, so replacing links while looping is safe
-  const allLinks = document.querySelectorAll("a");
-  logX(`Scanning ${allLinks.length} hyperlinks to remove click intercept`);
+  const allLinks = root.querySelectorAll("a[href]");
   let cleaned = 0;
   for (const lnk of allLinks) {
     // Ignore any links that are to Reddit itself
@@ -3393,6 +3464,8 @@ function basicHyperlinks() {
       }
       continue;
     }
+    // Already cleaned (by an earlier pass)
+    if (lnk.dataset.pmClean) continue;
     // Replace the link with a copy, which drops Reddit's click handlers
     const cloneLink = lnk.cloneNode(true);
     // Cloning did not seem to sanitize as expected.
@@ -3401,10 +3474,11 @@ function basicHyperlinks() {
     cloneLink.removeAttribute("data-outbound-url");
     cloneLink.removeAttribute("data-outbound-expiration");
     cloneLink.removeAttribute("data-href-url");
+    cloneLink.dataset.pmClean = "1";
     lnk.replaceWith(cloneLink);
     cleaned++;
   }
-  logX(`  Sanitized ${cleaned} hyperlinks`);
+  return cleaned;
 }
 
 /** Adds the post page's styles. */
@@ -3572,6 +3646,11 @@ function setStyles() {
     .cmtHidden { color: #999; font-size: 11px; }
     .cmtText { margin: 1px 0 4px 20px; max-width: 820px; }
     .cmtText p { margin: 0 0 0.45em; }
+    .cmtVid {
+        display: block; max-width: 100%; max-height: 400px;
+        margin: 4px 0; background: black;
+    }
+    .cmtVidCap { font-size: 12px; color: #666; margin-bottom: 4px; }
     .cmtText p:last-child { margin-bottom: 0; }
     .cmtText blockquote {
         margin: 0.3em 0; padding-left: 8px; border-left: 3px solid #ccc;
