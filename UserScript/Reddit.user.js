@@ -22,7 +22,7 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.5
+// @version       1.5.1
 // @grant         none
 // ==/UserScript==
 
@@ -1725,11 +1725,13 @@ function startLedger() {
   // Hide Reddit's posts and add our rows in one go, so the feed's loader
   // never shows at the top of the page and loads posts too early
   // Everything beside the feed on its way up (subreddit banner, header,
-  // tabs) goes too
+  // tabs) goes too. :has() only looks at descendants, so the feed itself
+  // must be excluded by name: on the front page it is a child of main, and
+  // hiding it stops Reddit's loader from ever seeing the viewport
   setLedgerStyles(`
     reddit-header-large, #left-sidebar-container, #right-sidebar-container,
-    #subgrid-container > :not(:has(shreddit-feed)),
-    main#main-content > :not(:has(shreddit-feed)),
+    #subgrid-container > :not(shreddit-feed, :has(shreddit-feed)),
+    main#main-content > :not(shreddit-feed, :has(shreddit-feed)),
     shreddit-feed > :not(faceplate-partial)`);
   buildLedger();
   scanFeed();
