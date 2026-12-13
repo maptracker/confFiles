@@ -22,8 +22,8 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.5.1
-// @grant         none
+// @version       1.6
+// @grant         GM_openInTab
 // ==/UserScript==
 
 /* General Goals
@@ -1699,8 +1699,9 @@ const ledgerColumns = [
 const ledger = { root: null, bar: null, hdr: null, rows: null };
 // What the page is: set by startLedger() or startListingLedger(). Holds
 // name (shown in the bar), sorts (choices for the sort drop-down: label,
-// href, selected), showRange (whether to offer Top's time ranges) and
-// range (the current "t" value, or "").
+// href, selected), showRange (whether to offer Top's time ranges), range
+// (the current "t" value, or "") and openAll (whether to offer the "Open
+// all" buttons: static pages only).
 let ledgerPage = null;
 const scheduleFeedScan = batchCalls(scanFeed, 200);
 
@@ -1794,7 +1795,8 @@ function listingPageInfo() {
     name: names.map((n) => "r/" + n).join(" + "),
     sorts,
     showRange: sort === "top" || sort === "controversial",
-    range: pageRange()
+    range: pageRange(),
+    openAll: true
   };
 }
 
@@ -1844,8 +1846,10 @@ function buildLedger() {
   ledger.root.append(ledger.bar, ledger.hdr, ledger.rows);
   document.body.insertBefore(ledger.root, document.body.firstChild);
   setRowHeight(savedRowHeight());
-  placeLedgerHeader();
-  window.addEventListener("resize", placeLedgerHeader);
+  // The bar's height changes after this: parts of it are hidden once the
+  // rows are in (eg the Up% strip, the reset button), and it wraps onto
+  // more lines in narrow windows
+  new ResizeObserver(placeLedgerHeader).observe(ledger.bar);
 }
 
 /** Keeps the sticky column header just below the (sticky) control bar. */
@@ -1914,8 +1918,181 @@ function buildLedgerBar() {
   bar.append(name, buildSortSelect(ledgerPage.sorts));
   if (ledgerPage.showRange) bar.append(buildRangeSelect());
   bar.append(ageLegend, upLegend, height);
-  bar.append(note, reset, tor);
+  bar.append(note);
+  if (ledgerPage.openAll) bar.append(buildOpenAll());
+  bar.append(reset, tor);
   return bar;
+}
+
+/**
+ * Builds the "Open all: [Content] [Comments]" buttons, which open a
+ * background tab for each row shown, in the order shown. Their hover text
+ * and counts are kept current by updateOpenAll().
+ * @return {!HTMLSpanElement} The buttons, with their label.
+ */
+function buildOpenAll() {
+  const group = document.createElement("span");
+  group.id = "ldgOpenAll";
+  group.className = "ldgGroup";
+  group.append("Open all:");
+  group.append(makeOpenAllButton("content", "Content"));
+  group.append(makeOpenAllButton("comments", "Comments"));
+  group.append(buildTabHelp());
+  return group;
+}
+
+/**
+ * Builds the (?) icon after the "Open all" buttons. Its note, on how to
+ * make Firefox move to the next tab (not back here) when one of the opened
+ * tabs is closed, shows while the mouse is over the icon; a click keeps it
+ * open until its [x] is clicked.
+ * @return {!HTMLSpanElement} The icon and its note.
+ */
+function buildTabHelp() {
+  const wrap = makeEl("span", "ldgHelpWrap");
+  const icon = makeEl("span", "ldgHelp", "?");
+  const box = makeEl("div", "ldgHelpBox");
+  const close = makeEl("span", "ldgHelpX", "×");
+  close.title = "Close";
+  const code = (text) => makeEl("code", "", text);
+  const para = (...kids) => {
+    const p = makeEl("p");
+    p.append(...kids);
+    return p;
+  };
+  const list = makeEl("ul");
+  const item = (...kids) => {
+    const li = makeEl("li");
+    li.append(...kids);
+    list.appendChild(li);
+  };
+  item(code("true"), " (default): closing one returns to this page.");
+  item(
+    code("false"),
+    ": closing one moves to the tab on its right, or on its left if it " +
+      "was the last tab."
+  );
+  box.append(
+    close,
+    makeEl("b", "", "Closing the opened tabs"),
+    para(
+      "Tabs open in the background, right after this one, in ledger " +
+        "order. When you close one, Firefox goes back to this page, " +
+        "because this page opened it."
+    ),
+    para(
+      "To change that, open ",
+      code("about:config"),
+      " in the address bar and set ",
+      code("browser.tabs.selectOwnerOnClose"),
+      ":"
+    ),
+    list,
+    para(
+      "The setting applies to every tab in Firefox, not just these. " +
+        "Only the tab you return to after closing one is affected."
+    )
+  );
+  icon.addEventListener("click", () => {
+    wrap.classList.toggle("ldgPinned");
+    fitHelpBox(box);
+  });
+  wrap.addEventListener("mouseenter", () => fitHelpBox(box));
+  // Closing hides the note even while the mouse is still over it
+  close.addEventListener("click", () => {
+    wrap.classList.remove("ldgPinned");
+    wrap.classList.add("ldgShut");
+  });
+  wrap.addEventListener("mouseleave", () => wrap.classList.remove("ldgShut"));
+  wrap.append(icon, box);
+  return wrap;
+}
+
+/**
+ * Keeps a shown note inside the window: it opens below its icon, and
+ * moves left as far as needed to keep its right edge on screen.
+ * @param {!HTMLDivElement} box The note.
+ */
+function fitHelpBox(box) {
+  box.style.left = "";
+  const rect = box.getBoundingClientRect();
+  // Hidden (zero size): nothing to fit
+  if (!rect.width) return;
+  const margin = 8;
+  const over = rect.right - (document.documentElement.clientWidth - margin);
+  if (over > 0) {
+    box.style.left = -Math.min(over, rect.left - margin) + "px";
+  }
+}
+
+/**
+ * Builds one "Open all" button.
+ * @param {string} kind "content" or "comments" (see openAllRows).
+ * @param {string} text The button text.
+ * @return {!HTMLButtonElement} The button.
+ */
+function makeOpenAllButton(kind, text) {
+  const but = document.createElement("button");
+  but.type = "button";
+  but.className = "ldgOpen";
+  but.dataset.kind = kind;
+  but.textContent = text;
+  but.addEventListener("click", () => openAllRows(kind));
+  return but;
+}
+
+/**
+ * The rows currently shown: not hidden by a filter or the user style.
+ * @return {!Array<!HTMLDivElement>} The rows, in display order.
+ */
+function shownLedgerRows() {
+  return [...ledger.rows.children].filter((row) => row.offsetParent !== null);
+}
+
+/**
+ * Updates the "Open all" buttons' hover text for the number of rows shown.
+ * @param {number} shown Rows shown.
+ */
+function updateOpenAll(shown) {
+  for (const but of document.querySelectorAll("#ldgOpenAll .ldgOpen")) {
+    but.disabled = shown === 0;
+    if (but.dataset.kind === "content") {
+      but.title =
+        `Open ${shown} tabs, one for each post's content. ` +
+        "Some content may require the tab to be the post's comment page";
+    } else {
+      but.title = `Open ${shown} tabs, one for each post below`;
+    }
+  }
+}
+
+/**
+ * Opens a background tab for each row shown, in ledger order (so as
+ * sorted): its content (where the thumbnail links) or its comments.
+ * Violentmonkey puts each new tab right after this one, so they are opened
+ * last row first.
+ * @param {string} kind "content" or "comments".
+ */
+function openAllRows(kind) {
+  const key = kind === "content" ? "openContent" : "openComments";
+  const urls = shownLedgerRows()
+    .map((row) => row.dataset[key])
+    .filter(Boolean);
+  for (const url of urls.reverse()) openBackgroundTab(url);
+  logX(`[+] Reddit Comments - Opened ${urls.length} ${kind} tabs`);
+}
+
+/**
+ * Opens a URL in a background tab next to this one. Without
+ * GM_openInTab (eg in a test page) falls back to window.open.
+ * @param {string} url The address.
+ */
+function openBackgroundTab(url) {
+  if (typeof GM_openInTab === "function") {
+    GM_openInTab(url, { active: false, insert: true });
+  } else {
+    window.open(url, "_blank");
+  }
 }
 
 /**
@@ -2239,7 +2416,10 @@ function buildLedgerRow(info) {
     ageFrac: hours / ledgerAgeHours,
     sortTitle: title.toLowerCase(),
     sortSub: sub.toLowerCase(),
-    sortAuthor: author.toLowerCase()
+    sortAuthor: author.toLowerCase(),
+    // Targets for the "Open all" buttons
+    openContent: thumbTarget(info),
+    openComments: comUrl
   });
 
   // Score, comments, Up%, age
@@ -2265,7 +2445,7 @@ function buildLedgerRow(info) {
   row.appendChild(subCell);
 
   // Thumbnail, linked to the content
-  const thumb = makeLink(thumbTarget(info), "");
+  const thumb = makeLink(row.dataset.openContent, "");
   thumb.className = "ldgThumb";
   if (info.thumb) {
     const img = document.createElement("img");
@@ -2566,14 +2746,14 @@ function applyLedgerFilters() {
     row.classList.toggle("ldgHidden", old || low);
   }
   // Count what actually shows, so rows hidden by the user style count too
-  let shown = 0;
-  for (const row of rows) if (row.offsetParent !== null) shown++;
+  const shown = shownLedgerRows().length;
   const note = document.getElementById("ldgNote");
   if (shown === rows.length) {
     note.textContent = `${rows.length} posts`;
   } else {
     note.textContent = `${shown} of ${rows.length} posts`;
   }
+  updateOpenAll(shown);
   const active =
     ledgerFilters.age !== Infinity || ledgerFilters.up !== -Infinity;
   document.getElementById("ldgReset").style.display = active ? "" : "none";
@@ -2697,6 +2877,55 @@ function setLedgerStyles(hidden) {
         color: black;
     }
     #ldgReset:hover { background: #ffc8c8; }
+    /* Content green, Comments blue: pale fills like the reset button,
+       with a stronger border and text so the two are told apart */
+    .ldgOpen {
+        font: inherit; font-size: 11px; font-weight: 600; padding: 0 6px;
+        cursor: pointer; border: 1px solid; border-radius: 3px;
+    }
+    .ldgOpen[data-kind="content"] {
+        background: #dcf3e2; border-color: #5aa872; color: #1d5e30;
+    }
+    .ldgOpen[data-kind="content"]:hover { background: #bfe8ca; }
+    .ldgOpen[data-kind="comments"] {
+        background: #dfe9ff; border-color: #6f93d8; color: #1a4fb5;
+    }
+    .ldgOpen[data-kind="comments"]:hover { background: #c6d8ff; }
+    .ldgOpen:disabled { cursor: default; opacity: 0.5; }
+    /* (?) after the "Open all" buttons, and its note */
+    .ldgHelpWrap { position: relative; display: inline-flex; }
+    .ldgHelp {
+        display: inline-flex; align-items: center; justify-content: center;
+        width: 15px; height: 15px; border-radius: 50%;
+        background: #808080; color: white; font-size: 11px;
+        font-weight: bold; cursor: pointer; user-select: none;
+    }
+    .ldgHelpBox {
+        display: none; position: absolute; top: 100%; left: 0;
+        z-index: 10; width: 392px; max-width: calc(100vw - 16px);
+        box-sizing: border-box; margin-top: 4px; padding: 8px 22px 8px 10px;
+        background: white; color: #1a1a1a; border: 1px solid #999;
+        border-radius: 4px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+        font-size: 12px; font-style: normal; font-weight: normal;
+        line-height: 1.4; white-space: normal;
+    }
+    .ldgHelpWrap:hover .ldgHelpBox, .ldgHelpWrap.ldgPinned .ldgHelpBox {
+        display: block;
+    }
+    .ldgHelpWrap.ldgShut:not(.ldgPinned) .ldgHelpBox { display: none; }
+    .ldgHelpBox p { margin: 6px 0 0; }
+    .ldgHelpBox ul { margin: 4px 0 0; padding-left: 18px; }
+    .ldgHelpBox code {
+        font-size: 11px; background: #f0f0f0; padding: 0 3px;
+        border-radius: 2px;
+    }
+    /* The close button only shows once the note is kept open */
+    .ldgHelpX {
+        display: none; position: absolute; top: 2px; right: 6px;
+        font-size: 15px; color: #666; cursor: pointer;
+    }
+    .ldgHelpWrap.ldgPinned .ldgHelpX { display: block; }
+    .ldgHelpX:hover { color: black; }
     #ldgBar .ldgTor { margin-left: auto; font-size: 12px; }
 
     /* Right-triangle slider: thin on the left, tall on the right */
