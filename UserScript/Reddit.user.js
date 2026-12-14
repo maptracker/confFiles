@@ -22,7 +22,7 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.6.1
+// @version       1.6.2
 // @grant         GM_openInTab
 // ==/UserScript==
 
@@ -790,7 +790,9 @@ function relocateByType(post, type) {
       return false;
     case "video": {
       const player = post.querySelector("shreddit-player");
-      return !!player && relocatePackagedVideo(player);
+      return (
+        !!player && (relocatePackagedVideo(player) || relocateHlsVideo(player))
+      );
     }
     case "link":
       return relocateLink(post);
@@ -1029,10 +1031,7 @@ function relocateVideo(player) {
     // this as a "plain" video. Give up and stuff the Reddit player in
     logX("[3] Reddit Comments II - Adding full Reddit video player");
     addVideo(player);
-    // Slam in some explicit styles, since our CSS won't pass the shadow root
-    vid.style.setProperty("width", "auto", "important");
-    vid.style.setProperty("object-fit", "contain", "important");
-    vid.style.setProperty("display", "block", "important");
+    fitPlayer(player);
   } else {
     logX("[3] Reddit Comments II - Content type: Video");
     // Relocating the original video didn't work at all
@@ -1045,7 +1044,8 @@ function relocateVideo(player) {
 /**
  * Builds a plain video element. Its size comes from the styles (the media
  * height slider).
- * @param {string} src The video file URL.
+ * @param {?string} src The video file URL; null for none (eg a source set
+ *     later by playHlsPlain()).
  * @param {?string} poster Optional preview image URL.
  * @return {!HTMLVideoElement} The new video element.
  */
@@ -1055,6 +1055,7 @@ function makeVideoTag(src, poster) {
   newVid.muted = true;
   newVid.preload = "auto";
   if (poster) newVid.poster = poster;
+  if (!src) return newVid;
   const vidSrc = document.createElement("source");
   vidSrc.src = src;
   newVid.appendChild(vidSrc);
@@ -1112,11 +1113,304 @@ function playerVideoUrl(player) {
   return player.getAttribute("src") || (src && src.getAttribute("src"));
 }
 
+/** Largest download, in bytes, chosen for an HLS video (fits MSE limits). */
+const hlsMaxBytes = 80e6;
+
+/**
+ * Reads the attributes of an HLS tag line (`#EXT-X-...:A=1,B="x,y"`).
+ * @param {string} line The tag line.
+ * @return {!Object<string, string>} Attribute values, quotes removed.
+ */
+function m3uAttrs(line) {
+  const attrs = {};
+  const body = line.slice(line.indexOf(":") + 1);
+  for (const [, key, val] of body.matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,]*)/g)) {
+    attrs[key] = val.replace(/^"|"$/g, "");
+  }
+  return attrs;
+}
+
+/**
+ * Fetches an HLS playlist as text.
+ * @param {string} url The playlist URL.
+ * @return {!Promise<string>} The playlist text.
+ */
+function fetchPlaylist(url) {
+  return fetch(url).then((resp) => {
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${url}`);
+    return resp.text();
+  });
+}
+
+/**
+ * Reads an HLS media playlist whose segments are byte ranges of one MP4
+ * file (Reddit's CMAF layout).
+ * @param {string} url The media playlist URL.
+ * @return {!Promise<?{file: string, duration: number}>} The MP4 URL and
+ *     length in seconds, or null if the segments are separate files.
+ */
+function hlsMediaFile(url) {
+  return fetchPlaylist(url).then((text) => {
+    const map = text.match(/^#EXT-X-MAP:.*$/m);
+    const uri = map && m3uAttrs(map[0]).URI;
+    if (!uri) return null;
+    let duration = 0;
+    for (const [, secs] of text.matchAll(/^#EXTINF:([\d.]+)/gm)) {
+      duration += Number(secs);
+    }
+    return { file: new URL(uri, url).href, duration };
+  });
+}
+
+/**
+ * Reads the variant streams of an HLS master playlist.
+ * @param {string} text The master playlist.
+ * @param {string} master Its URL (relative URIs are resolved against it,
+ *     and its query is kept).
+ * @return {!Array<!Object>} One record per stream: uri, height (the short
+ *     side), bandwidth, vCodec, aCodec and audio (playlist URL or null),
+ *     tallest first; for equal heights, the richer sound first.
+ */
+function hlsStreams(text, master) {
+  const lines = text.split(/\r?\n/);
+  const query = new URL(master).search;
+  const near = (uri) => {
+    const u = new URL(uri, master);
+    u.search = query;
+    return u.href;
+  };
+  const audios = {};
+  const streams = [];
+  lines.forEach((line, i) => {
+    if (line.startsWith("#EXT-X-MEDIA:")) {
+      const a = m3uAttrs(line);
+      if (a.TYPE === "AUDIO" && a.URI) audios[a["GROUP-ID"]] = near(a.URI);
+    } else if (line.startsWith("#EXT-X-STREAM-INF:") && lines[i + 1]) {
+      const a = m3uAttrs(line);
+      const res = (a.RESOLUTION || "0x0").split("x").map(Number);
+      const codecs = (a.CODECS || "").split(",");
+      streams.push({
+        uri: near(lines[i + 1].trim()),
+        height: Math.min(res[0], res[1]),
+        bandwidth: Number(a.BANDWIDTH) || 0,
+        vCodec: codecs.find((c) => !/^mp4a/.test(c)) || "avc1.4d401f",
+        aCodec: codecs.find((c) => /^mp4a/.test(c)) || "mp4a.40.2",
+        audio: a.AUDIO ? audios[a.AUDIO] : null
+      });
+    }
+  });
+  streams.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth);
+  return streams;
+}
+
+/**
+ * Finds the MP4 files behind a Reddit HLS master playlist. Reddit keeps
+ * video and sound in separate files, and its player joins them with Media
+ * Source Extensions (which is why the player's own video has a `blob:`
+ * source that can't be reused). Picks the tallest rendition expected to
+ * fit in hlsMaxBytes.
+ * @param {string} master The master playlist URL (the player's `src`).
+ * @return {!Promise<?Object>} {video, videoType, audio, audioType} (audio
+ *     fields null for silent videos), or null if the layout isn't known.
+ */
+function hlsVideoFiles(master) {
+  let streams;
+  let pick;
+  let video;
+  return fetchPlaylist(master)
+    .then((text) => {
+      streams = hlsStreams(text, master);
+      return streams.length ? hlsMediaFile(streams[0].uri) : null;
+    })
+    .then((first) => {
+      if (!first) return null;
+      pick =
+        streams.find((s) => (s.bandwidth * first.duration) / 8 < hlsMaxBytes) ||
+        streams[streams.length - 1];
+      return pick === streams[0] ? first : hlsMediaFile(pick.uri);
+    })
+    .then((found) => {
+      video = found;
+      return video && pick.audio ? hlsMediaFile(pick.audio) : null;
+    })
+    .then((audio) => {
+      if (!video) return null;
+      return {
+        video: video.file,
+        videoType: `video/mp4; codecs="${pick.vCodec}"`,
+        audio: audio ? audio.file : null,
+        audioType: audio ? `audio/mp4; codecs="${pick.aCodec}"` : null
+      };
+    });
+}
+
+/**
+ * Appends one chunk to a SourceBuffer.
+ * @param {!SourceBuffer} buf The buffer (not updating).
+ * @param {!Uint8Array} chunk The bytes.
+ * @return {!Promise<void>} Resolves when the buffer has taken them.
+ */
+function appendChunk(buf, chunk) {
+  return new Promise((resolve, reject) => {
+    buf.addEventListener("updateend", resolve, { once: true });
+    buf.addEventListener("error", reject, { once: true });
+    buf.appendBuffer(chunk);
+  });
+}
+
+/**
+ * Downloads a file into a SourceBuffer, a chunk at a time, so playback can
+ * start before the download ends.
+ * @param {!SourceBuffer} buf The buffer.
+ * @param {string} url The file URL.
+ * @return {!Promise<void>} Resolves when all of the file is appended.
+ */
+function streamIntoBuffer(buf, url) {
+  return fetch(url).then((resp) => {
+    if (!resp.ok || !resp.body) {
+      throw new Error(`HTTP ${resp.status} for ${url}`);
+    }
+    const reader = resp.body.getReader();
+    const next = () =>
+      reader.read().then(({ done, value }) => {
+        if (done) return undefined;
+        return appendChunk(buf, value).then(next);
+      });
+    return next();
+  });
+}
+
+/**
+ * Plays a Reddit HLS video in a plain video element: the video and sound
+ * MP4 files are fed to one MediaSource, so the browser's own controls
+ * (volume included) work as usual.
+ * @param {!HTMLVideoElement} vid The video element.
+ * @param {string} master The HLS master playlist URL.
+ * @return {!Promise<void>} Rejects if the video can't be played this way.
+ */
+function playHlsPlain(vid, master) {
+  if (!window.MediaSource) {
+    return Promise.reject(new Error("No MediaSource support"));
+  }
+  return hlsVideoFiles(master).then((files) => {
+    if (!files) throw new Error("Unknown HLS layout");
+    const tracks = [[files.video, files.videoType]];
+    if (files.audio) tracks.push([files.audio, files.audioType]);
+    const bad = tracks.find(([, type]) => !MediaSource.isTypeSupported(type));
+    if (bad) throw new Error(`Unsupported type ${bad[1]}`);
+    const ms = new MediaSource();
+    const opened = new Promise((resolve) =>
+      ms.addEventListener("sourceopen", resolve, { once: true })
+    );
+    vid.src = URL.createObjectURL(ms);
+    return opened
+      .then(() => {
+        URL.revokeObjectURL(vid.src);
+        return Promise.all(
+          tracks.map(([url, type]) =>
+            streamIntoBuffer(ms.addSourceBuffer(type), url)
+          )
+        );
+      })
+      .then(() => {
+        if (ms.readyState === "open") ms.endOfStream();
+      });
+  });
+}
+
+/**
+ * Starts playHlsPlain() once the video is near the screen, so videos far
+ * down a comment thread aren't downloaded unless reached.
+ * @param {!HTMLVideoElement} vid The video element (already in the page).
+ * @param {string} master The HLS master playlist URL.
+ * @param {function(!Error)} onFail Called if the video can't be played.
+ */
+function loadHlsWhenNear(vid, master, onFail) {
+  const obs = new IntersectionObserver(
+    (entries) => {
+      if (!entries.some((e) => e.isIntersecting)) return;
+      obs.disconnect();
+      playHlsPlain(vid, master).catch((err) => {
+        logX(`[x] Reddit Comments - HLS video failed: ${err.message}`);
+        onFail(err);
+      });
+    },
+    { rootMargin: "800px" }
+  );
+  obs.observe(vid);
+}
+
+/**
+ * Makes a callback that puts an element back where its stand-in is.
+ * @param {!Element} standIn The element now in the page.
+ * @param {!Element} original The element to restore.
+ * @return {function()} The callback.
+ */
+function swapBack(standIn, original) {
+  return () => standIn.replaceWith(original);
+}
+
+/**
+ * Whether a URL is an HLS playlist.
+ * @param {?string} url The URL.
+ * @return {boolean} True for .m3u8 URLs.
+ */
+function isHlsUrl(url) {
+  return !!url && /\.m3u8(\?|$)/.test(url);
+}
+
+/**
+ * Shows the post's Reddit-hosted HLS video as a plain video tag (see
+ * playHlsPlain()). If that fails, Reddit's own player is shown instead.
+ * @param {!Element} player The shreddit-player element.
+ * @return {boolean} True if the player has an HLS source.
+ */
+function relocateHlsVideo(player) {
+  const master = player.getAttribute("src");
+  if (!isHlsUrl(master)) return false;
+  logX("[3] Reddit Comments II - Content type: HLS video");
+  const vid = makeVideoTag(null, player.getAttribute("poster"));
+  addVideo(vid);
+  loadHlsWhenNear(vid, master, () => {
+    vid.parentNode.replaceChildren(player);
+    fitPlayer(player);
+  });
+  return true;
+}
+
+/**
+ * Sizes Reddit's own player to its video, so its controls span only the
+ * video and not the whole page width. The video lives in the player's
+ * shadow root, which page styles can't reach.
+ * @param {!Element} player The shreddit-player element.
+ */
+function fitPlayer(player) {
+  const fit = () => {
+    const vid = player.shadowRoot && player.shadowRoot.querySelector("video");
+    if (!vid || !vid.videoWidth) return false;
+    const h = `min(var(--pmMediaH), ${vid.videoHeight}px)`;
+    player.style.setProperty("display", "block", "important");
+    player.style.setProperty("height", h, "important");
+    player.style.setProperty("width", "auto", "important");
+    player.style.setProperty("max-width", "100%", "important");
+    player.style.aspectRatio = `${vid.videoWidth} / ${vid.videoHeight}`;
+    vid.style.setProperty("width", "100%", "important");
+    vid.style.setProperty("object-fit", "contain", "important");
+    return true;
+  };
+  if (fit()) return;
+  // Wait (up to 30 seconds) for the player to learn its video's size
+  let tries = 0;
+  const timer = setInterval(() => {
+    if (fit() || ++tries > 30) clearInterval(timer);
+  }, 1000);
+}
+
 /**
  * Replaces each Reddit player in a comment's text with a plain video tag,
  * dropping everything Reddit wraps around it (figure, link, sizing divs,
  * loaders). A figure's caption, if any, is kept below the video. Players
- * marked `gif` loop and play on their own, muted.
+ * marked `gif` loop and play on their own, muted; others start unmuted.
  * @param {!Element} text The comment's text div.
  */
 function plainCommentVideos(text) {
@@ -1128,12 +1422,19 @@ function plainCommentVideos(text) {
       logX("[x] Reddit Comments - Comment video without a source");
       continue;
     }
-    const vid = makeVideoTag(url, player.getAttribute("poster"));
+    // An HLS playlist isn't a video file: playHlsPlain() reads it
+    const hls = isHlsUrl(url);
+    const vid = makeVideoTag(hls ? null : url, player.getAttribute("poster"));
     vid.className = "cmtVid";
     vid.preload = "metadata";
     if (player.hasAttribute("gif")) {
       vid.loop = true;
       vid.autoplay = true;
+    } else {
+      // Plays only when clicked, so sound can be on. Comment videos are
+      // small, and Firefox drops the volume button from narrow videos, so
+      // a muted one could not be unmuted.
+      vid.muted = false;
     }
     // The outermost wrapper still inside the comment text
     let outer = player.closest("figure") || player.closest("a") || player;
@@ -1141,6 +1442,8 @@ function plainCommentVideos(text) {
     const cap = outer.querySelector("figcaption");
     outer.replaceWith(vid);
     if (cap) vid.after(makeEl("div", "cmtVidCap", cap.textContent.trim()));
+    // If that fails, Reddit's own player goes back
+    if (hls) loadHlsWhenNear(vid, url, swapBack(vid, outer));
   }
 }
 
