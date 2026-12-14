@@ -22,7 +22,7 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.6.2
+// @version       1.6.3
 // @grant         GM_openInTab
 // ==/UserScript==
 
@@ -1592,6 +1592,7 @@ function buildCommentBar() {
   const histo = makeEl("span");
   histo.id = "pmHisto";
   histo.title = "Click a bar: show comments scoring at least that much";
+  histo.addEventListener("click", histoClick);
   const all = makeEl("span", "pmAll", "all");
   all.title = "Show every comment";
   all.addEventListener("click", () => setComThreshold(-Infinity));
@@ -1705,10 +1706,39 @@ function updateHistogram() {
     bar.style.backgroundColor = countStyle(score).backgroundColor || "#ccc";
     bar.title = `Top ${rank}: ≥ ${fmtFull(score)} points`;
     if (score < comView.thresh) bar.classList.add("pmOut");
-    bar.addEventListener("click", () => setComThreshold(score));
+    bar.dataset.score = score;
     bars.push(bar);
   }
   histo.replaceChildren(...bars);
+}
+
+/**
+ * Sets the score cutoff from a click anywhere on the score chart, not
+ * just on a bar: the gaps between bars, the space above short bars and
+ * the chart's padding all count. A click goes to the first bar whose
+ * right edge is past it, so a gap counts as the bar to its right
+ * (the lower score); past the last bar counts as the last bar. A click on
+ * a bar itself uses that bar.
+ * @param {!MouseEvent} ev The click on #pmHisto.
+ */
+function histoClick(ev) {
+  const histo = ev.currentTarget;
+  const bars = histo.children;
+  if (!bars.length) return;
+  if (ev.target.parentNode === histo) {
+    setComThreshold(Number(ev.target.dataset.score));
+    return;
+  }
+  let hit = bars[bars.length - 1];
+  for (const bar of bars) {
+    // Bars are drawn snapped to whole pixels, and clicks come in whole
+    // pixels: the pixel column at a bar's rounded right edge is the gap
+    if (ev.clientX < Math.round(bar.getBoundingClientRect().right)) {
+      hit = bar;
+      break;
+    }
+  }
+  setComThreshold(Number(hit.dataset.score));
 }
 
 /**
