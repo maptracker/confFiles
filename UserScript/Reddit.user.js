@@ -22,7 +22,7 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.7
+// @version       1.8
 // @grant         GM_openInTab
 // ==/UserScript==
 
@@ -2111,9 +2111,15 @@ const ledger = { root: null, bar: null, hdr: null, rows: null };
 // What the page is: set by startLedger() or startListingLedger(). Holds
 // name (shown in the bar), sorts (choices for the sort drop-down: label,
 // href, selected), showRange (whether to offer Top's time ranges), range
-// (the current "t" value, or "") and openAll (whether to offer the "Open
-// all" buttons: static pages only).
+// (the current "t" value, or "") and openMax (the most tabs the "Open all" /
+// "Open 25" buttons open per click: Infinity for every row shown, 0 for no
+// buttons). Pages with bookmark rows also have markFrom: the number of posts
+// before the first one on the page.
 let ledgerPage = null;
+// Tabs per click on pages that keep loading more posts
+const openBatchSize = 25;
+// Posts between bookmark rows
+const bookmarkEvery = 25;
 const scheduleFeedScan = batchCalls(scanFeed, 200);
 
 /** Waits for Reddit's feed, then builds the ledger and keeps it filled. */
@@ -2126,12 +2132,16 @@ function startLedger() {
   const sub = window.location.pathname.match(/^\/r\/([^/]+)/);
   let name = "Front page";
   if (sub && sub[1].toLowerCase() !== "popular") name = "r/" + sub[1];
+  // Feeds mixing every subreddit don't get the "Open 25" buttons
+  const isMixed = !sub || /^(popular|all)$/i.test(sub[1]);
   ledgerPage = {
     name,
     sorts: feedSortChoices(),
     showRange: /\/top\/?$/.test(window.location.pathname),
-    range: pageRange()
+    range: pageRange(),
+    openMax: isMixed ? 0 : openBatchSize
   };
+  if (!isMixed) ledgerPage.markFrom = startCount();
   ledgerAgeHours = topRangeHours[ledgerPage.range] || topRangeHours.day;
   logX(`[1] Reddit Comments - Building ledger, age scale ${ledgerAgeHours}h`);
   // Hide Reddit's posts and add our rows in one go, so the feed's loader
@@ -2207,7 +2217,7 @@ function listingPageInfo() {
     sorts,
     showRange: sort === "top" || sort === "controversial",
     range: pageRange(),
-    openAll: true
+    openMax: Infinity
   };
 }
 
@@ -2244,6 +2254,61 @@ function buildPageLinks() {
     nav.appendChild(link);
   }
   return nav;
+}
+
+/**
+ * The number of posts before this page's first one: the "count" URL
+ * parameter, which Reddit only honors along with "after".
+ * @return {number} The count, or 0 when starting from the top.
+ */
+function startCount() {
+  const params = new URLSearchParams(window.location.search);
+  if (!params.get("after")) return 0;
+  const count = parseInt(params.get("count"), 10);
+  return count > 0 ? count : 0;
+}
+
+/**
+ * Adds a thin row linking to this listing from the last added post on, if
+ * the number of posts so far is a multiple of bookmarkEvery.
+ * @param {string} id The last added post's ID, eg "t3_1g0c767".
+ */
+function addBookmarkRow(id) {
+  if (ledgerPage.markFrom === undefined || !/^t3_/.test(id)) return;
+  const count = ledgerPage.markFrom + ledgerIds.size;
+  if (count % bookmarkEvery !== 0) return;
+  const url = new URL(window.location.href);
+  url.hash = "";
+  url.searchParams.delete("before");
+  url.searchParams.set("count", count);
+  url.searchParams.set("after", id);
+  const row = makeEl("div", "ldgMark");
+  row.append(
+    makeLink(
+      url.href,
+      `Bookmark /${ledgerPage.name} at this point (image ${count})`
+    )
+  );
+  ledger.rows.appendChild(row);
+}
+
+/**
+ * Where bookmark rows have no shown post between them (eg all were opened by
+ * "Open 25"), shows only the last of them.
+ * @param {!Array<!HTMLDivElement>} shownRows The post rows shown.
+ */
+function updateBookmarkRows(shownRows) {
+  const shown = new Set(shownRows);
+  let prev = null;
+  for (const el of ledger.rows.children) {
+    if (el.classList.contains("ldgMark")) {
+      if (prev) prev.classList.add("ldgHidden");
+      el.classList.remove("ldgHidden");
+      prev = el;
+    } else if (shown.has(el)) {
+      prev = null;
+    }
+  }
 }
 
 /** Builds the (empty) ledger at the top of the page. */
@@ -2330,27 +2395,33 @@ function buildLedgerBar() {
   if (ledgerPage.showRange) bar.append(buildRangeSelect());
   bar.append(ageLegend, upLegend, height);
   bar.append(note);
-  if (ledgerPage.openAll) bar.append(buildOpenAll());
+  if (ledgerPage.openMax > 0) bar.append(buildOpenAll());
   bar.append(reset, tor);
   return bar;
 }
 
 /**
  * Builds the "Open all: [Content] [Comments]" buttons, which open a
- * background tab for each row shown, in the order shown. Their hover text
- * and counts are kept current by updateOpenAll().
+ * background tab for each row shown, in the order shown. On pages that keep
+ * loading posts they read "Open 25:" and open the first 25 rows, or however
+ * many are shown. The label and hover text are kept current by
+ * updateOpenAll().
  * @return {!HTMLSpanElement} The buttons, with their label.
  */
 function buildOpenAll() {
   const group = document.createElement("span");
   group.id = "ldgOpenAll";
   group.className = "ldgGroup";
-  group.append("Open all:");
+  const label = makeEl("span", "", "Open all:");
+  label.id = "ldgOpenLabel";
+  group.append(label);
   group.append(
-    makeOpenAllButton("content", "Content", () => openAllRows("content"))
+    makeOpenAllButton("content", "Content", (ev) => openAllRows("content", ev))
   );
   group.append(
-    makeOpenAllButton("comments", "Comments", () => openAllRows("comments"))
+    makeOpenAllButton("comments", "Comments", (ev) =>
+      openAllRows("comments", ev)
+    )
   );
   group.append(buildTabHelp("ledger"));
   return group;
@@ -2446,7 +2517,7 @@ function fitHelpBox(box) {
  * Builds one "Open all" button.
  * @param {string} kind "content" or "comments" (sets its color).
  * @param {string} text The button text.
- * @param {function()} open Opens the tabs.
+ * @param {function(!MouseEvent)} open Click handler: opens the tabs.
  * @return {!HTMLButtonElement} The button.
  */
 function makeOpenAllButton(kind, text, open) {
@@ -2460,44 +2531,71 @@ function makeOpenAllButton(kind, text, open) {
 }
 
 /**
+ * Every post's row, without the bookmark rows between them.
+ * @return {!Array<!HTMLDivElement>} The rows, in display order.
+ */
+function ledgerPostRows() {
+  return [...ledger.rows.querySelectorAll(".ldgRow")];
+}
+
+/**
  * The rows currently shown: not hidden by a filter or the user style.
  * @return {!Array<!HTMLDivElement>} The rows, in display order.
  */
 function shownLedgerRows() {
-  return [...ledger.rows.children].filter((row) => row.offsetParent !== null);
+  return ledgerPostRows().filter((row) => row.offsetParent !== null);
 }
 
 /**
- * Updates the "Open all" buttons' hover text for the number of rows shown.
+ * Updates the "Open all" / "Open 25" buttons for the number of rows shown:
+ * hover text, and (on pages that keep loading posts) the number in the label.
  * @param {number} shown Rows shown.
  */
 function updateOpenAll(shown) {
+  const label = document.getElementById("ldgOpenLabel");
+  // No buttons on this page
+  if (!label) return;
+  const isBatch = ledgerPage.openMax !== Infinity;
+  const count = Math.min(shown, ledgerPage.openMax);
+  if (isBatch) label.textContent = `Open ${count}:`;
   for (const but of document.querySelectorAll("#ldgOpenAll .ldgOpen")) {
-    but.disabled = shown === 0;
+    but.disabled = count === 0;
     if (but.dataset.kind === "content") {
       but.title =
-        `Open ${shown} tabs, one for each post's content. ` +
+        `Open ${count} tabs, one for each post's content. ` +
         "Some content may require the tab to be the post's comment page";
     } else {
-      but.title = `Open ${shown} tabs, one for each post below`;
+      but.title = `Open ${count} tabs, one for each post below`;
+    }
+    if (isBatch) {
+      but.title += `. Takes the first ${count} posts, then hides their rows`;
     }
   }
 }
 
 /**
- * Opens a background tab for each row shown, in ledger order (so as
- * sorted): its content (where the thumbnail links) or its comments.
- * Violentmonkey puts each new tab right after this one, so they are opened
- * last row first.
+ * Opens a background tab for each row shown, up to ledgerPage.openMax, in
+ * ledger order (so as sorted): its content (where the thumbnail links) or
+ * its comments. Violentmonkey puts each new tab right after this one, so
+ * they are opened last row first.
+ * On pages that keep loading posts the opened rows are then hidden, which
+ * brings Reddit's loader closer to the window, so it fetches more.
  * @param {string} kind "content" or "comments".
+ * @param {!MouseEvent} ev The click.
  */
-function openAllRows(kind) {
+function openAllRows(kind, ev) {
+  const isBatch = ledgerPage.openMax !== Infinity;
+  // A double click would open the next batch as well
+  if (isBatch && ev.detail > 1) return;
   const key = kind === "content" ? "openContent" : "openComments";
-  const urls = shownLedgerRows()
-    .map((row) => row.dataset[key])
-    .filter(Boolean);
-  for (const url of urls.reverse()) openBackgroundTab(url);
-  logX(`[+] Reddit Comments - Opened ${urls.length} ${kind} tabs`);
+  const rows = shownLedgerRows()
+    .slice(0, ledgerPage.openMax)
+    .filter((row) => row.dataset[key]);
+  for (const row of [...rows].reverse()) openBackgroundTab(row.dataset[key]);
+  logX(`[+] Reddit Comments - Opened ${rows.length} ${kind} tabs`);
+  if (!isBatch) return;
+  for (const row of rows) row.classList.add("ldgOpened");
+  applyLedgerFilters();
 }
 
 /**
@@ -2674,7 +2772,7 @@ function buildLedgerHeader() {
  * layout listings don't give one).
  */
 function updateLedgerColumns() {
-  const rows = [...ledger.rows.children];
+  const rows = ledgerPostRows();
   const subs = new Set(rows.map((row) => row.dataset.sortSub));
   const anyRatio = rows.some((row) => !isNaN(parseFloat(row.dataset.ratio)));
   ledger.root.classList.toggle("ldgNoSub", subs.size <= 1);
@@ -2698,6 +2796,7 @@ function scanFeed() {
     if (!info.id) continue;
     if (addLedgerRow(info)) {
       added++;
+      addBookmarkRow(info.id);
     } else {
       repeats++;
     }
@@ -3157,20 +3256,26 @@ function fracToRatio(frac) {
 
 /** Hides rows that fail a filter, and updates the count and reset button. */
 function applyLedgerFilters() {
-  const rows = ledger.rows.children;
+  const rows = ledgerPostRows();
   for (const row of rows) {
     const old = Number(row.dataset.ageFrac) > ledgerFilters.age;
     const low = Number(row.dataset.ratio) < ledgerFilters.up;
     row.classList.toggle("ldgHidden", old || low);
   }
   // Count what actually shows, so rows hidden by the user style count too
-  const shown = shownLedgerRows().length;
+  const shownRows = shownLedgerRows();
+  const shown = shownRows.length;
+  updateBookmarkRows(shownRows);
+  // Rows already opened by "Open 25" are counted apart
+  const opened = ledger.rows.querySelectorAll(".ldgOpened").length;
+  const total = rows.length - opened;
   const note = document.getElementById("ldgNote");
-  if (shown === rows.length) {
-    note.textContent = `${rows.length} posts`;
+  if (shown === total) {
+    note.textContent = `${total} posts`;
   } else {
-    note.textContent = `${shown} of ${rows.length} posts`;
+    note.textContent = `${shown} of ${total} posts`;
   }
+  if (opened > 0) note.textContent += `, ${opened} opened`;
   updateOpenAll(shown);
   const active =
     ledgerFilters.age !== Infinity || ledgerFilters.up !== -Infinity;
@@ -3203,7 +3308,7 @@ function sortLedger(key, toggle) {
     // Text A-Z and age newest first; numbers biggest first
     ledgerSort.dir = isText || key === "age" ? 1 : -1;
   }
-  const rows = [...ledger.rows.children];
+  const rows = ledgerPostRows();
   rows.sort((a, b) => {
     const x = a.dataset[key];
     const y = b.dataset[key];
@@ -3211,6 +3316,8 @@ function sortLedger(key, toggle) {
     return ledgerSort.dir * ((Number(x) || 0) - (Number(y) || 0));
   });
   ledger.rows.append(...rows);
+  // Bookmark rows mark places in Reddit's order, so they mean nothing now
+  ledger.root.classList.add("ldgSorted");
 }
 
 /**
@@ -3326,7 +3433,14 @@ function setLedgerStyles(hidden) {
     #ldgHdr .ldgR { text-align: right; }
     .ldgRow { height: var(--ldgRowH); border-bottom: 1px solid #eee; }
     .ldgRow:hover { background: #f6f8ff; }
-    .ldgRow.ldgHidden { display: none ! important; }
+    .ldgRow.ldgHidden, .ldgRow.ldgOpened { display: none ! important; }
+    /* Bookmark rows: thin, across every column */
+    .ldgMark {
+        padding: 1px 6px; font-size: 11px; line-height: 14px;
+        text-align: left; background: #f3f3f3; color: #666;
+        border-bottom: 1px solid #ddd;
+    }
+    .ldgMark.ldgHidden, .ldgSorted .ldgMark { display: none; }
     .ldgCell {
         height: 100%; padding: 0 6px; overflow: hidden;
         display: flex; align-items: center;
