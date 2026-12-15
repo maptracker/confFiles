@@ -22,7 +22,7 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.6.3
+// @version       1.7
 // @grant         GM_openInTab
 // ==/UserScript==
 
@@ -684,8 +684,28 @@ function addMediaBar() {
   if (gallery) {
     const n = gallery.children.length;
     bar.append(`${n} images · click one for full size`);
+    bar.append(buildGalleryOpenAll(gallery));
   }
   contentDiv.before(bar);
+}
+
+/**
+ * Builds "Open all: [Content]" for a gallery: a background tab for each
+ * image, in gallery order, as the ledger's "Open all" does for rows.
+ * @param {!HTMLDivElement} gallery The #newGallery div.
+ * @return {!HTMLSpanElement} The button and its (?) note.
+ */
+function buildGalleryOpenAll(gallery) {
+  const urls = [...gallery.querySelectorAll("a[href]")].map((a) => a.href);
+  const but = makeOpenAllButton("content", "Content", () => {
+    // Each new tab goes right after this one: open the last one first
+    for (const url of [...urls].reverse()) openBackgroundTab(url);
+    logX(`[+] Reddit Comments - Opened ${urls.length} gallery tabs`);
+  });
+  but.title = `Open ${urls.length} tabs, one for each image`;
+  const group = makeEl("span", "ldgGroup");
+  group.append("Open all:", but, buildTabHelp("gallery"));
+  return group;
 }
 
 /**
@@ -2326,9 +2346,13 @@ function buildOpenAll() {
   group.id = "ldgOpenAll";
   group.className = "ldgGroup";
   group.append("Open all:");
-  group.append(makeOpenAllButton("content", "Content"));
-  group.append(makeOpenAllButton("comments", "Comments"));
-  group.append(buildTabHelp());
+  group.append(
+    makeOpenAllButton("content", "Content", () => openAllRows("content"))
+  );
+  group.append(
+    makeOpenAllButton("comments", "Comments", () => openAllRows("comments"))
+  );
+  group.append(buildTabHelp("ledger"));
   return group;
 }
 
@@ -2337,9 +2361,10 @@ function buildOpenAll() {
  * make Firefox move to the next tab (not back here) when one of the opened
  * tabs is closed, shows while the mouse is over the icon; a click keeps it
  * open until its [x] is clicked.
+ * @param {string} order Where the tabs' order comes from, eg "ledger".
  * @return {!HTMLSpanElement} The icon and its note.
  */
-function buildTabHelp() {
+function buildTabHelp(order) {
   const wrap = makeEl("span", "ldgHelpWrap");
   const icon = makeEl("span", "ldgHelp", "?");
   const box = makeEl("div", "ldgHelpBox");
@@ -2367,8 +2392,9 @@ function buildTabHelp() {
     close,
     makeEl("b", "", "Closing the opened tabs"),
     para(
-      "Tabs open in the background, right after this one, in ledger " +
-        "order. When you close one, Firefox goes back to this page, " +
+      "Tabs open in the background, right after this one, in " +
+        order +
+        " order. When you close one, Firefox goes back to this page, " +
         "because this page opened it."
     ),
     para(
@@ -2418,17 +2444,18 @@ function fitHelpBox(box) {
 
 /**
  * Builds one "Open all" button.
- * @param {string} kind "content" or "comments" (see openAllRows).
+ * @param {string} kind "content" or "comments" (sets its color).
  * @param {string} text The button text.
+ * @param {function()} open Opens the tabs.
  * @return {!HTMLButtonElement} The button.
  */
-function makeOpenAllButton(kind, text) {
+function makeOpenAllButton(kind, text, open) {
   const but = document.createElement("button");
   but.type = "button";
   but.className = "ldgOpen";
   but.dataset.kind = kind;
   but.textContent = text;
-  but.addEventListener("click", () => openAllRows(kind));
+  but.addEventListener("click", open);
   return but;
 }
 
@@ -3268,55 +3295,7 @@ function setLedgerStyles(hidden) {
         color: black;
     }
     #ldgReset:hover { background: #ffc8c8; }
-    /* Content green, Comments blue: pale fills like the reset button,
-       with a stronger border and text so the two are told apart */
-    .ldgOpen {
-        font: inherit; font-size: 11px; font-weight: 600; padding: 0 6px;
-        cursor: pointer; border: 1px solid; border-radius: 3px;
-    }
-    .ldgOpen[data-kind="content"] {
-        background: #dcf3e2; border-color: #5aa872; color: #1d5e30;
-    }
-    .ldgOpen[data-kind="content"]:hover { background: #bfe8ca; }
-    .ldgOpen[data-kind="comments"] {
-        background: #dfe9ff; border-color: #6f93d8; color: #1a4fb5;
-    }
-    .ldgOpen[data-kind="comments"]:hover { background: #c6d8ff; }
-    .ldgOpen:disabled { cursor: default; opacity: 0.5; }
-    /* (?) after the "Open all" buttons, and its note */
-    .ldgHelpWrap { position: relative; display: inline-flex; }
-    .ldgHelp {
-        display: inline-flex; align-items: center; justify-content: center;
-        width: 15px; height: 15px; border-radius: 50%;
-        background: #808080; color: white; font-size: 11px;
-        font-weight: bold; cursor: pointer; user-select: none;
-    }
-    .ldgHelpBox {
-        display: none; position: absolute; top: 100%; left: 0;
-        z-index: 10; width: 392px; max-width: calc(100vw - 16px);
-        box-sizing: border-box; margin-top: 4px; padding: 8px 22px 8px 10px;
-        background: white; color: #1a1a1a; border: 1px solid #999;
-        border-radius: 4px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
-        font-size: 12px; font-style: normal; font-weight: normal;
-        line-height: 1.4; white-space: normal;
-    }
-    .ldgHelpWrap:hover .ldgHelpBox, .ldgHelpWrap.ldgPinned .ldgHelpBox {
-        display: block;
-    }
-    .ldgHelpWrap.ldgShut:not(.ldgPinned) .ldgHelpBox { display: none; }
-    .ldgHelpBox p { margin: 6px 0 0; }
-    .ldgHelpBox ul { margin: 4px 0 0; padding-left: 18px; }
-    .ldgHelpBox code {
-        font-size: 11px; background: #f0f0f0; padding: 0 3px;
-        border-radius: 2px;
-    }
-    /* The close button only shows once the note is kept open */
-    .ldgHelpX {
-        display: none; position: absolute; top: 2px; right: 6px;
-        font-size: 15px; color: #666; cursor: pointer;
-    }
-    .ldgHelpWrap.ldgPinned .ldgHelpX { display: block; }
-    .ldgHelpX:hover { color: black; }
+    ${openAllStyles()}
     #ldgBar .ldgTor { margin-left: auto; font-size: 12px; }
 
     /* Right-triangle slider: thin on the left, tall on the right */
@@ -3814,6 +3793,66 @@ function sanitizeLinks(root) {
   return cleaned;
 }
 
+/**
+ * Styles for the "Open all" buttons and their (?) note, shared by the
+ * ledger and the post page's gallery.
+ * @return {string} The CSS.
+ */
+function openAllStyles() {
+  return `
+    .ldgGroup { display: inline-flex; align-items: center; gap: 4px; }
+    /* Content green, Comments blue: pale fills like the reset button,
+       with a stronger border and text so the two are told apart */
+    .ldgOpen {
+        font: inherit; font-size: 11px; font-weight: 600; padding: 0 6px;
+        cursor: pointer; border: 1px solid; border-radius: 3px;
+    }
+    .ldgOpen[data-kind="content"] {
+        background: #dcf3e2; border-color: #5aa872; color: #1d5e30;
+    }
+    .ldgOpen[data-kind="content"]:hover { background: #bfe8ca; }
+    .ldgOpen[data-kind="comments"] {
+        background: #dfe9ff; border-color: #6f93d8; color: #1a4fb5;
+    }
+    .ldgOpen[data-kind="comments"]:hover { background: #c6d8ff; }
+    .ldgOpen:disabled { cursor: default; opacity: 0.5; }
+    /* (?) after the "Open all" buttons, and its note */
+    .ldgHelpWrap { position: relative; display: inline-flex; }
+    .ldgHelp {
+        display: inline-flex; align-items: center; justify-content: center;
+        width: 15px; height: 15px; border-radius: 50%;
+        background: #808080; color: white; font-size: 11px;
+        font-weight: bold; cursor: pointer; user-select: none;
+    }
+    .ldgHelpBox {
+        display: none; position: absolute; top: 100%; left: 0;
+        z-index: 10; width: 392px; max-width: calc(100vw - 16px);
+        box-sizing: border-box; margin-top: 4px; padding: 8px 22px 8px 10px;
+        background: white; color: #1a1a1a; border: 1px solid #999;
+        border-radius: 4px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
+        font-size: 12px; font-style: normal; font-weight: normal;
+        line-height: 1.4; white-space: normal;
+    }
+    .ldgHelpWrap:hover .ldgHelpBox, .ldgHelpWrap.ldgPinned .ldgHelpBox {
+        display: block;
+    }
+    .ldgHelpWrap.ldgShut:not(.ldgPinned) .ldgHelpBox { display: none; }
+    .ldgHelpBox p { margin: 6px 0 0; }
+    .ldgHelpBox ul { margin: 4px 0 0; padding-left: 18px; }
+    .ldgHelpBox code {
+        font-size: 11px; background: #f0f0f0; padding: 0 3px;
+        border-radius: 2px;
+    }
+    /* The close button only shows once the note is kept open */
+    .ldgHelpX {
+        display: none; position: absolute; top: 2px; right: 6px;
+        font-size: 15px; color: #666; cursor: pointer;
+    }
+    .ldgHelpWrap.ldgPinned .ldgHelpX { display: block; }
+    .ldgHelpX:hover { color: black; }
+  `;
+}
+
 /** Adds the post page's styles. */
 function setStyles() {
   const style = document.createElement("style");
@@ -3882,6 +3921,11 @@ function setStyles() {
     .vidDiv video {
         display: block; max-width: 100%; max-height: var(--pmMediaH);
         width: auto; height: auto; object-fit: contain; background: black;
+    }
+    ${openAllStyles()}
+    /* Reddit's page styles make buttons tall: keep it a line high */
+    .pmMediaBar .ldgOpen {
+        height: 20px; min-height: 0; line-height: 18px;
     }
     #newGallery { display: flex; flex-wrap: wrap; gap: 6px; }
     .tilesz { width: var(--pmTile); height: var(--pmTile); }
