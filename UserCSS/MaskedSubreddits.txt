@@ -67,6 +67,8 @@ allthequestions
 AltSelfies
 Amazing
 Amazingdigitalcircus
+AmazonDSPDrivers
+AmazonFC
 americandad
 AmIOverreacting
 AmItheAsshole
@@ -94,12 +96,14 @@ anoto
 antimeme
 Antimoneymemes
 antitrampo
+anxietymemes
 AnythingGoesNews
 Apartmentliving
 apenas_coisas
 apple
 AppleIndia
 appreciateNickiminaj
+A_Premium_Auto_Parts
 aquarium
 AquaSama
 arcane
@@ -131,6 +135,7 @@ ATLA_circlejerk
 attackontitan
 AttitudeEra
 AugustaMains
+AusFinance
 AustralianCattleDog
 Austria
 automobil
@@ -146,6 +151,7 @@ Baking
 balatro
 bald
 BaldursGate3
+BambuLab
 banalgens
 bangalore
 BangaloreSocial
@@ -254,6 +260,7 @@ breakingbad
 Brewers
 bridget
 BrieLarson
+brisket
 BronxNY
 brooklynninenine
 BroThrewInAFunFact
@@ -535,17 +542,20 @@ DramaLlamaHQ
 drawthisasdeltarune2
 Dressmaker
 dropout
+DrunkenGoddessReflux
 DTI
 dualipa
 dualipa02
 DunderMifflin
 DungeonCrawlerCarl
 dunstkirsten
+duschgedanken
 DynastyFF
 earclacks
 EbonyImagination
 EDH
 EducatedInvesting
+Eevee
 egg_irl
 EgyGym
 Eldenring
@@ -745,6 +755,7 @@ GTA6
 GTA6_News
 GTA6_playbook
 GTA6unmoderated
+GTACars
 GTAIV
 gtaonline
 gtaonlinecommunity
@@ -888,6 +899,7 @@ Indiangamers
 IndianGaming
 Indiangirlsontinder
 IndianHistory
+IndianHistoryMemes
 indianmedschool
 indianmemer
 IndianMemeTemplates
@@ -959,6 +971,7 @@ jazzcirclejerk
 JBTVCommunity
 JEENEETards
 JeevaExplainsTheJoke
+JeffArcuri
 jennie
 jerma985
 jerseyshore
@@ -1186,6 +1199,7 @@ mensfashionadvice
 Mensmittenwithkittens
 MEOW_IRL
 Meowscarada
+Meowscaradasimps
 MetalGearInMyAss
 MetaphorReFantazio
 Metroid
@@ -1483,6 +1497,7 @@ Pomeranians
 pools
 popculturechat
 popculturemix
+PopCultureNewsUSA
 PopCultureV2
 popheadscirclejerk
 popping
@@ -1675,6 +1690,7 @@ ShareMarketupdates
 Shark_Park
 Shenseea
 shield
+shieldbro
 Shihtzu
 ShingekiNoKyojin
 ShinyPokemon
@@ -1718,6 +1734,7 @@ SnacksIndia
 snappijuorutofftopic
 Snorkblot
 snowrunner
+soartistic
 SoccerCentral
 soccercirclejerk
 soccermemes
@@ -1786,6 +1803,7 @@ stremtch
 Studium
 stunfisk
 StVO
+submissionfighting
 SuccessionTV
 SunbringerMains
 sundaysarthak
@@ -1797,6 +1815,7 @@ SupermodelCats
 Supernatural
 superseriousfamilyguy
 Superstonk
+survivor
 sutesfozes
 sweden
 SwiftlyNeutral
@@ -1840,6 +1859,7 @@ TharCriminals
 theamazingdigitalciru
 TheBatmanFilm
 theboondocks
+TheBoredDen
 TheBoys
 TheDailySource
 TheDigitalCircus
@@ -1861,6 +1881,7 @@ TheOdysseyHadAPurpose
 TheOther14
 ThePittTVShow
 TheRebeccaFerguson
+ThereGoesMyPaycheck
 ThereIsnoCat
 thesims
 TheSoftlLifeDaily
@@ -2008,11 +2029,13 @@ WaterfallDump
 WCW
 Weddingattireapproval
 weddingshaming
+WeddingsPhilippines
 Weddingsunder10k
 weed
 WeirdSideHustles
 WeirdThingsToLearn
 WellExcuseMePrincess
+Weltnachrichten
 wendigoon
 WhatAWeeb
 whatisameem
@@ -2066,6 +2089,7 @@ xbox
 XboxSupport
 Xennials
 Xenoblade_Chronicles
+xmen
 Xmen97
 Xochitl_Gomez_
 XXRunning
