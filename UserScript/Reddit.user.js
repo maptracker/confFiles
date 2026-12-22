@@ -22,7 +22,7 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.8
+// @version       1.9
 // @grant         GM_openInTab
 // ==/UserScript==
 
@@ -85,36 +85,11 @@ const wallRetryMax = 10;
 if (identifyContext() !== "wall") setTimeout(modifyDoc, 3000);
 
 function modifyDoc() {
-  doubleNext();
   highlightX();
   filterButtons();
   colorRecentness();
   torSwap();
   basicHyperlinks();
-}
-
-function doubleNext() {
-  for (const but of document.querySelectorAll(".next-button")) {
-    const a = but.querySelector("a");
-    if (!a) continue;
-    const href = a.href;
-    if (/count=/.test(href) && !/\+/.test(href)) {
-      a.href = doubleSubUrl(href);
-      logX("[-] Reddit Comments - Patched Next url");
-    }
-    but.style.backgroundColor = "green";
-  }
-}
-
-/**
- * Rewrites "/r/<sr>/" in a URL to "/r/<sr>+<sr>/". URLs that already name
- * more than one subreddit are left alone.
- * @param {string} href The URL.
- * @return {string} The rewritten URL.
- */
-function doubleSubUrl(href) {
-  if (/\/r\/[^/]*\+/.test(href)) return href;
-  return href.replace(/\/r\/([^/+]+)\//, (_, sr) => `/r/${sr}+${sr}/`);
 }
 
 /**
@@ -515,7 +490,7 @@ function buildSummaryLine() {
   }
   const sub = postEl.getAttribute("subreddit-name");
   if (sub) {
-    const a = makeLink(doubleSubUrl(`/r/${sub}/`), "r/" + sub);
+    const a = makeLink(`/r/${sub}/`, "r/" + sub);
     a.className = "pmSub";
     line.appendChild(a);
   }
@@ -1312,7 +1287,7 @@ function playHlsPlain(vid, master) {
   if (!window.MediaSource) {
     return Promise.reject(new Error("No MediaSource support"));
   }
-  return hlsVideoFiles(master).then((files) => {
+  return hlsVideoFiles(corsVideoUrl(master)).then((files) => {
     if (!files) throw new Error("Unknown HLS layout");
     const tracks = [[files.video, files.videoType]];
     if (files.audio) tracks.push([files.audio, files.audioType]);
@@ -1336,6 +1311,17 @@ function playHlsPlain(vid, master) {
         if (ms.readyState === "open") ms.endOfStream();
       });
   });
+}
+
+/**
+ * cf.v.redd.it sends no Access-Control-Allow-Origin header, so fetch()
+ * fails there; v.redd.it serves the same (signed) paths with "*". Relative
+ * playlist entries then resolve to v.redd.it as well.
+ * @param {string} url A video URL.
+ * @return {string} The URL on v.redd.it, if it was on cf.v.redd.it.
+ */
+function corsVideoUrl(url) {
+  return url.replace(/^https:\/\/cf\.v\.redd\.it\//, "https://v.redd.it/");
 }
 
 /**
@@ -1863,7 +1849,7 @@ function moveOneComment(com) {
   if (!com || doneComs.has(com)) return false;
 
   const comID = com.getAttribute("thingid");
-  if (comLookup.has(comID)) {
+  if (comID && comLookup.has(comID)) {
     // A relocated DIV was already made for this ID
     // This shouldn't happen, but I think some comments may be
     // re-loading into the DOM? Hide it, but don't count it as moved.
@@ -1881,7 +1867,8 @@ function moveOneComment(com) {
     ms: parseStamp(com.getAttribute("created") || ""),
     parent: null
   };
-  comLookup.set(comID, rec);
+  // Without an ID (never seen so far) it can't be a reply's parent
+  if (comID) comLookup.set(comID, rec);
   const depth = Number(com.getAttribute("depth")) || 0;
   rec.el.style.setProperty("--rail", railColors[depth % railColors.length]);
   // Lets the div[data-author] rules in Reddit.user.css match this comment
@@ -1890,7 +1877,9 @@ function moveOneComment(com) {
 
   // The comment text
   const text = makeEl("div", "cmtText");
-  const comVal = com.querySelector('[slot="comment"]');
+  // Only the comment's own text: a deleted comment has none, and a plain
+  // descendant search would take its first reply's text instead
+  const comVal = ownCommentPart(com, '[slot="comment"]')[0];
   const kid1 = comVal && comVal.firstElementChild;
   if (kid1) {
     // Skip Reddit's intermediate div and take everything inside it
@@ -2005,13 +1994,26 @@ function setCollapsed(rec, closed) {
  * @return {?Element} The faceplate-partial loader, or null.
  */
 function findMoreReplies(com) {
-  const loaders = com.querySelectorAll(
+  const loaders = ownCommentPart(
+    com,
     'faceplate-partial.more-comments-partial[loading="action"]'
   );
-  for (const el of loaders) {
-    if (el.parentElement.closest("shreddit-comment") === com) return el;
-  }
-  return null;
+  return loaders[0] || null;
+}
+
+/**
+ * Finds the elements inside a comment that belong to it, not to one of its
+ * replies. Replies are nested inside their parent's shreddit-comment, so a
+ * plain querySelector also finds the replies' parts: wrong whenever the
+ * comment lacks the part itself (eg a deleted comment has no text).
+ * @param {!Element} com The shreddit-comment element.
+ * @param {string} selector What to look for.
+ * @return {!Array<!Element>} The comment's own matches, in page order.
+ */
+function ownCommentPart(com, selector) {
+  return Array.from(com.querySelectorAll(selector)).filter(
+    (el) => el.parentElement.closest("shreddit-comment") === com
+  );
 }
 
 /**
@@ -2066,13 +2068,13 @@ const oldRangeNames = {
   "past year": "year",
   "all time": "all"
 };
-// Upvote ratio at the far (yellow) end of the Up% colors
-const upMin = 0.7;
-// Up% colors: the score tier colors purple, lime and yellow
+// Upvote ratio at the far (red) end of the Up% colors; lower ratios are red
+const upMin = 0.5;
+// Up% colors: light green at 100%, yellow at 75%, red at 50%
 const upColors = [
-  [128, 0, 128],
-  [0, 255, 0],
-  [255, 255, 0]
+  [144, 238, 144],
+  [255, 255, 0],
+  [255, 0, 0]
 ];
 // Row height slider: from very dense to tall enough to see thumbnails well
 const rowHeightKey = "redditLedgerRowHeight";
@@ -2198,13 +2200,13 @@ function startListingLedger() {
 function listingPageInfo() {
   const [, spec, pathSort] =
     window.location.pathname.match(/^\/r\/([^/]+)\/?([a-z]*)/) || [];
-  // One name, even if given twice
+  // Each name once, even if given twice
   const names = [];
   for (const n of spec.split("+")) {
     const seen = names.some((x) => x.toLowerCase() === n.toLowerCase());
     if (n && !seen) names.push(n);
   }
-  const base = names.length === 1 ? `${names[0]}+${names[0]}` : spec;
+  const base = names.join("+");
   let sort = "hot";
   if (listingSorts.includes(pathSort)) sort = pathSort;
   const sorts = listingSorts.map((s) => ({
@@ -2236,7 +2238,7 @@ function pageRange() {
 
 /**
  * Builds the row of prev and next links below an Old layout listing, from
- * Reddit's own, with the subreddit name doubled when it names only one.
+ * Reddit's own.
  * @return {!HTMLDivElement} The row (empty on a single page).
  */
 function buildPageLinks() {
@@ -2249,7 +2251,7 @@ function buildPageLinks() {
   for (const [sel, text] of links) {
     const a = document.querySelector(".nav-buttons " + sel);
     if (!a) continue;
-    const link = makeLink(doubleSubUrl(a.href), text);
+    const link = makeLink(a.href, text);
     link.className = "ldgPage";
     nav.appendChild(link);
   }
@@ -2910,8 +2912,10 @@ function thingType(d) {
 
 /**
  * Builds the ledger row for one post. The row is a div carrying
- * data-subreddit, data-author and data-domain, so the masking rules in
- * Reddit.user.css can hide it.
+ * data-subreddit, data-author, and data-domain plus a bare domain (as on
+ * shreddit-post), so the masking rules in Reddit.user.css can hide it.
+ * The domain is left off for text posts (self.<sr>) and for reddit.com
+ * (galleries, crossposts).
  * @param {!Object} info The post (see postFromShreddit).
  * @return {!HTMLDivElement} The row.
  */
@@ -2924,7 +2928,10 @@ function buildLedgerRow(info) {
   row.className = "ldgRow";
   setDataAttr(row, "subreddit", sub);
   setDataAttr(row, "author", author);
-  setDataAttr(row, "domain", domain);
+  if (!/^self\.|^reddit\.com$/.test(domain)) {
+    setDataAttr(row, "domain", domain);
+    if (domain) row.setAttribute("domain", domain);
+  }
   Object.assign(row.dataset, {
     score,
     comments: coms,
@@ -2955,7 +2962,7 @@ function buildLedgerRow(info) {
   for (const cell of row.children) cell.classList.add("ldgNum");
 
   // Subreddit, next to the numbers so it is read along with them
-  const subLink = makeLink(`/r/${sub}+${sub}/`, `r/${sub}`);
+  const subLink = makeLink(`/r/${sub}/`, `r/${sub}`);
   subLink.className = "ldgSub";
   const subCell = ledgerCell(subLink, null);
   subCell.classList.add("ldgSubCell", "ldgColSub");
@@ -3213,8 +3220,8 @@ function countStyle(n) {
 }
 
 /**
- * Colors for an upvote ratio: purple at 100%, lime at 85%, yellow at 70% or
- * less (the score tier colors).
+ * Colors for an upvote ratio: light green at 100%, yellow at 75%, red at 50%
+ * or less, blended in between.
  * @param {number} ratio The upvote ratio (0-1), or NaN.
  * @return {!Object} Inline styles.
  */
@@ -3234,15 +3241,22 @@ function ageStyle(hours) {
 }
 
 /**
- * A background color with black or white text, whichever reads better.
+ * A background color with black or white text, whichever has the higher
+ * contrast ratio (WCAG relative luminance).
  * @param {string} hex The background color, "#rrggbb".
  * @return {!Object} Inline styles.
  */
 function colorStyle(hex) {
   const n = parseInt(hex.slice(1), 16);
-  const lum =
-    (0.299 * (n >> 16) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
-  return { backgroundColor: hex, color: lum > 0.58 ? "black" : "white" };
+  const [r, g, b] = [n >> 16, (n >> 8) & 255, n & 255].map((c) => {
+    c /= 255;
+    if (c <= 0.03928) return c / 12.92;
+    return Math.pow((c + 0.055) / 1.055, 2.4);
+  });
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  // Contrast with black is (lum + 0.05) / 0.05, with white 1.05 / (lum + 0.05);
+  // they are equal at lum = 0.179
+  return { backgroundColor: hex, color: lum > 0.179 ? "black" : "white" };
 }
 
 /**
@@ -3359,6 +3373,7 @@ function setRowHeight(px) {
 function setLedgerStyles(hidden) {
   const style = document.createElement("style");
   style.textContent = `
+    ${blockerStyles()}
     ${hidden} {
         display: none ! important;
     }
@@ -3967,11 +3982,31 @@ function openAllStyles() {
   `;
 }
 
+/**
+ * CSS against Reddit's blocking dialogs (eg the "Mature Content" banner),
+ * shared by the post page and the ledger. Reddit's own head style sets
+ * .rpl-scroll-lock { overflow: hidden !important } on body while one is
+ * open, which stops all scrolling; the html prefix outranks that rule
+ * wherever ours sits in the page.
+ * @return {string} The rules.
+ */
+function blockerStyles() {
+  return `
+    configured-xpromo-modal, .configured-xpromo-modal {
+        display: none !important;
+    }
+    html body.rpl-scroll-lock {
+        overflow: visible !important; padding-right: 0 !important;
+    }
+  `;
+}
+
 /** Adds the post page's styles. */
 function setStyles() {
   const style = document.createElement("style");
 
   style.textContent = `
+    ${blockerStyles()}
     #newSpace {
         max-width: 1100px; margin: 0 auto; padding: 0 12px 40px;
         position: relative; z-index: 3;
