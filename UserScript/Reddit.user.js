@@ -22,8 +22,9 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.9
+// @version       1.10
 // @grant         GM_openInTab
+// @grant         GM_setClipboard
 // ==/UserScript==
 
 /* General Goals
@@ -339,6 +340,7 @@ function startPostPage() {
   for (const size of Object.values(mediaSizes)) {
     newSpace.style.setProperty(size.prop, savedSize(size) + "px");
   }
+  newSpace.classList.toggle("silOn", savedSilState());
   headDiv = makeEl("div");
   headDiv.id = "pmHead";
   newSpace.appendChild(headDiv);
@@ -634,12 +636,13 @@ function savedSize(size) {
 
 /**
  * Adds the media size slider above the content: tile size for a gallery,
- * otherwise the height of images and videos. Nothing is added for posts
- * without either.
+ * otherwise the height of images and videos. The toggle for the SIL icons
+ * follows it. Nothing is added for posts without either kind of media (see
+ * addSilCommentToggle() for those).
  */
 function addMediaBar() {
   const gallery = contentDiv.querySelector("#newGallery");
-  const media = contentDiv.querySelector("img.pmMedia, .vidDiv video");
+  const media = contentDiv.querySelector("img.pmMedia, .vidDiv");
   if (!gallery && !media) return;
   const size = gallery ? mediaSizes.tile : mediaSizes.height;
   const range = makeRange(size, (px) => {
@@ -655,7 +658,7 @@ function addMediaBar() {
   range.value = savedSize(size);
   range.title = `${size.label} ${range.value}px`;
   const bar = makeEl("div", "pmMediaBar");
-  bar.append(size.label, range);
+  bar.append(size.label, range, buildSilToggle());
   if (gallery) {
     const n = gallery.children.length;
     bar.append(`${n} images · click one for full size`);
@@ -683,6 +686,429 @@ function buildGalleryOpenAll(gallery) {
   return group;
 }
 
+// Simple Image Library (SIL) text. The functions using these are pure (no
+// page access), so scratch tests can run them in node.
+const silHeader = [
+  "# Directives for Simple Image Library (SIL), a Linux command-line image management tool",
+  "#   https://github.com/VCF/simpleImageLibrary"
+];
+const silNoneNote =
+  "# No images are currently selected, pick at least one image to queue for loading in SIL";
+// A run of emoji with the spaces around it. Each emoji is a keycap, a flag
+// letter or tag, a skin tone, a pictograph (but not the copyright,
+// registered and trademark signs) or a variation selector, plus any joiners
+// and selectors after it. Built from a string because jshint (esversion 6)
+// may reject \p{} in a literal.
+const silEmojiRun = new RegExp(
+  "\\s*(?:(?:[0-9#*]\\uFE0F?\\u20E3|\\p{Regional_Indicator}" +
+    "|[\\u{E0020}-\\u{E007F}\\u{1F3FB}-\\u{1F3FF}\\uFE0E\\uFE0F]" +
+    "|(?![\\u00A9\\u00AE\\u2122])\\p{Extended_Pictographic})" +
+    "[\\u200D\\uFE0E\\uFE0F]*\\s*)+",
+  "gu"
+);
+
+/**
+ * Cleans a title for SIL: line breaks become spaces and emoji are removed,
+ * without leaving a double space where one was.
+ * @param {?string} text The caption or post title.
+ * @return {string} The cleaned title; "" if nothing is left.
+ */
+function silCleanTitle(text) {
+  return (text || "")
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(silEmojiRun, (run) => (/\s/.test(run) ? " " : ""))
+    .trim();
+}
+
+/**
+ * Quotes a title for SIL: in double quotes, or in single quotes if it holds
+ * double ones. If it holds both kinds, its double quotes are removed.
+ * @param {string} title The cleaned title.
+ * @return {string} The quoted title.
+ */
+function silQuote(title) {
+  if (!title.includes('"')) return `"${title}"`;
+  if (!title.includes("'")) return `'${title}'`;
+  return `"${title.replace(/"/g, "")}"`;
+}
+
+/**
+ * Chooses the title of one of the post's own media: its caption, else the
+ * post title, numbered if other selected media would get the same one.
+ * @param {!Object} rec The media record; see silText().
+ * @param {string} postTitle The post's title.
+ * @param {boolean} numbered Whether to number an uncaptioned title.
+ * @return {string} The title, not yet quoted.
+ */
+function silTitle(rec, postTitle, numbered) {
+  const caption = silCleanTitle(rec.caption);
+  if (caption) return caption;
+  const title = silCleanTitle(postTitle);
+  const number = String(rec.number).padStart(2, "0");
+  // A post title that was only emoji leaves just the number
+  if (!title) return number;
+  return numbered ? `${number} ${title}` : title;
+}
+
+/**
+ * Builds the clipboard text for SIL from the selected media: the post's own
+ * media (titled, tagged with the subreddit), then media from comments (bare
+ * URLs, untagged).
+ * @param {!Array<{kind: string, number: number, caption: string,
+ *     url: string, selected: boolean}>} records All media on the page.
+ *     `kind` is "post" or "comment"; `number` is the position in the post
+ *     (from 1; unused for comments); `caption` is "" when absent. Post media
+ *     are sorted by number, comment media stay in the order given.
+ * @param {string} subreddit The subreddit's name, without "r/".
+ * @param {string} postTitle The post's title.
+ * @return {string} The text, ending in a line break.
+ */
+function silText(records, subreddit, postTitle) {
+  const picked = records.filter((rec) => rec.selected);
+  const header = [...silHeader, `TAG=Reddit/${subreddit}`].join("\n");
+  if (picked.length === 0) return `${header}\n${silNoneNote}\n`;
+  const post = picked
+    .filter((rec) => rec.kind === "post")
+    .sort((a, b) => a.number - b.number);
+  const comment = picked.filter((rec) => rec.kind === "comment");
+  const numbered = post.filter((rec) => !silCleanTitle(rec.caption)).length > 1;
+  // Blocks are separated by a blank line
+  const blocks = [header];
+  for (const rec of post) {
+    const title = silQuote(silTitle(rec, postTitle, numbered));
+    blocks.push(`${title}\n${rec.url}`);
+  }
+  // The closing tag directly follows the header if nothing is between them
+  if (post.length === 0) blocks[0] += "\nTAG=";
+  else blocks.push("TAG=");
+  blocks.push(...comment.map((rec) => rec.url));
+  return blocks.join("\n\n") + "\n";
+}
+
+// SIL shortcuts on the page: a toggle shows or hides an icon on each image,
+// and clicking an icon adds that image to, or takes it out of, the text on
+// the clipboard.
+const silStateKey = "redditSilShortcuts";
+// Every image or video with an icon: the records silText() takes, plus
+// `icon`, the icon's button, and for videos `findUrl` (see addSilIcon()).
+const silRecords = [];
+// Milliseconds a toast stays up
+const silToastTime = 2500;
+let silToastTimer = 0;
+// Icon shapes, as [SVG tag, attributes], on a 24 x 24 grid. "logo" is
+// SIL's own; "check" marks a selected image.
+const silShapes = {
+  logo: [
+    ["rect", { x: 3, y: 3, width: 7, height: 7, rx: 1.5 }],
+    ["rect", { x: 14, y: 3, width: 7, height: 7, rx: 1.5 }],
+    ["rect", { x: 3, y: 14, width: 7, height: 7, rx: 1.5 }],
+    ["path", { d: "M14 17.5h7M17.5 14v7" }]
+  ],
+  check: [
+    ["circle", { cx: 12, cy: 12, r: 11 }],
+    ["path", { d: "M6.5 12.5l4 4 7-8" }]
+  ]
+};
+
+/**
+ * Reads whether the SIL icons were last left on.
+ * @return {boolean} True if on; false if off, never set or unreadable.
+ */
+function savedSilState() {
+  try {
+    return localStorage.getItem(silStateKey) === "on";
+  } catch (e) {
+    // Storage blocked: start with the icons off
+    return false;
+  }
+}
+
+/**
+ * Draws one of the SIL icon shapes.
+ * @param {string} name A key of silShapes.
+ * @return {!SVGElement} The drawing.
+ */
+function silSvg(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", name === "logo" ? "silLogo" : "silCheck");
+  for (const [tag, attrs] of silShapes[name]) {
+    const part = document.createElementNS(ns, tag);
+    for (const key of Object.keys(attrs)) part.setAttribute(key, attrs[key]);
+    svg.appendChild(part);
+  }
+  return svg;
+}
+
+/**
+ * Builds the button that shows or hides the SIL icons. Hiding them keeps
+ * the selection and leaves the clipboard alone.
+ * @return {!HTMLButtonElement} The toggle.
+ */
+function buildSilToggle() {
+  const but = makeEl("button", "silIcon silToggle");
+  but.type = "button";
+  but.title = "Toggle Simple Image Library shortcuts";
+  but.setAttribute("aria-pressed", newSpace.classList.contains("silOn"));
+  but.appendChild(silSvg("logo"));
+  but.addEventListener("click", () => {
+    const isOn = newSpace.classList.toggle("silOn");
+    but.setAttribute("aria-pressed", isOn);
+    try {
+      localStorage.setItem(silStateKey, isOn ? "on" : "off");
+    } catch (e) {
+      // Storage blocked: the state just isn't remembered
+    }
+  });
+  return but;
+}
+
+/**
+ * Records an image or video and puts its SIL icon in the upper right corner
+ * of a box around it.
+ * @param {!HTMLElement} box The box. It must not be (in) a link, or a click
+ *     on the icon would follow it.
+ * @param {{kind: string, number: number, caption: string, url: string}}
+ *     info The media; see silText(). When `url` is "", `findUrl` must be a
+ *     function returning a promise of it, called when the icon is clicked.
+ * @return {!Object} The new record, already in silRecords.
+ */
+function addSilIcon(box, info) {
+  const icon = makeEl("button", "silIcon silPick");
+  icon.type = "button";
+  const rec = Object.assign({ selected: false, icon }, info);
+  icon.addEventListener("click", () => pickSilMedia(rec));
+  silRecords.push(rec);
+  box.classList.add("silBox");
+  box.appendChild(icon);
+  drawSilIcon(rec, 0);
+  return rec;
+}
+
+/**
+ * Gives a video a SIL icon. Its URL is looked up only when clicked: for a
+ * streamed video that means reading its playlists.
+ * @param {!HTMLElement} box The box around the video; see addSilIcon().
+ * @param {string} kind "post" or "comment".
+ * @param {!Element} player Reddit's player for the video.
+ * @param {string=} src The video file, for a player that doesn't name one.
+ */
+function addSilVideo(box, kind, player, src = "") {
+  const findUrl = () => {
+    const url = playerVideoUrl(player) || src;
+    if (isHlsUrl(url)) return hlsTallestFile(url);
+    if (/^https?:/.test(url)) return Promise.resolve(url);
+    return Promise.reject(new Error("the player names no video file"));
+  };
+  addSilIcon(box, { kind, number: 1, caption: "", url: "", findUrl });
+}
+
+/**
+ * Finds the best image file behind the link around a comment's image or GIF.
+ * Reddit's own copies (preview.redd.it) are named after the original, which
+ * is on i.redd.it. Images from elsewhere (external-preview.redd.it) are
+ * signed, so their link is used as it is.
+ * @param {?Element} link The link, if any.
+ * @return {string} The image's URL, or "" if the link isn't to an image.
+ */
+function silCommentFile(link) {
+  if (!link || !/\.(jpe?g|png|gif|webp)$/i.test(link.pathname)) return "";
+  // Eg /some-post-title-v0-lmwliztpf17i1.png, or just /lmwliztpf17i1.png
+  const own = link.pathname.match(/^\/(?:.*-v\d+-)?([a-z0-9]+\.[a-z]+)$/i);
+  if (link.hostname === "preview.redd.it" && own) {
+    return `https://i.redd.it/${own[1]}`;
+  }
+  return link.href;
+}
+
+/**
+ * Gives each image in a comment a SIL icon. Only images Reddit shows as a
+ * figure count, which leaves out inline emotes and avatars.
+ * @param {!Element} text The comment's text div.
+ */
+function addSilCommentImages(text) {
+  for (const img of text.querySelectorAll("figure.rte-media a > img")) {
+    // srcset only has smaller copies
+    const link = img.parentNode;
+    const url = silCommentFile(link) || largestSourceSet(img);
+    if (!url || /[?&]blur=/.test(url)) continue;
+    const box = makeEl("div", "silFit");
+    link.replaceWith(box);
+    box.appendChild(link);
+    addSilIcon(box, { kind: "comment", number: 0, caption: "", url });
+  }
+}
+
+/**
+ * Puts the SIL toggle in the comment bar once a comment has media, on posts
+ * without a media bar to hold it.
+ */
+function addSilCommentToggle() {
+  if (newSpace.querySelector(".silToggle")) return;
+  if (!silRecords.some((rec) => rec.kind === "comment")) return;
+  document.getElementById("pmComNote").before(buildSilToggle());
+}
+
+/**
+ * Lists the records in page order, for silText(). Comments loaded later can
+ * belong above earlier ones. Sorting comments only sets the CSS `order`, so
+ * this is always Reddit's order.
+ * @return {!Array<!Object>} The records.
+ */
+function silPageOrder() {
+  /* jshint bitwise: false */
+  const after = Node.DOCUMENT_POSITION_FOLLOWING;
+  return [...silRecords].sort((a, b) =>
+    a.icon.compareDocumentPosition(b.icon) & after ? -1 : 1
+  );
+}
+
+/**
+ * Counts images in words.
+ * @param {number} n The number.
+ * @return {string} Eg "1 image" or "3 images".
+ */
+function silCount(n) {
+  return n === 1 ? "1 image" : `${n} images`;
+}
+
+/**
+ * Makes an icon match its record.
+ * @param {!Object} rec The record.
+ * @param {number} count How many images are selected on the page.
+ */
+function drawSilIcon(rec, count) {
+  rec.icon.replaceChildren(silSvg(rec.selected ? "check" : "logo"));
+  rec.icon.setAttribute("aria-pressed", rec.selected);
+  if (rec.selected) {
+    rec.icon.title =
+      "This image has been added to your SIL configuration - " +
+      `${silCount(count)} currently in clipboard`;
+  } else {
+    rec.icon.title =
+      "Click to add Simple Image Library (SIL) download instructions " +
+      "to the clipboard";
+  }
+}
+
+/**
+ * Handles a click on an icon. A video's URL is looked up first, once; if
+ * that fails the video isn't selected, and the clipboard is left alone.
+ * @param {!Object} rec The record.
+ * @return {!Promise<void>} Resolves once done.
+ */
+function pickSilMedia(rec) {
+  if (rec.url) return toggleSilMedia(rec);
+  // Ignore more clicks during the lookup
+  if (rec.icon.hasAttribute("aria-busy")) return Promise.resolve();
+  rec.icon.setAttribute("aria-busy", "true");
+  return rec
+    .findUrl()
+    .catch((e) => {
+      logX(`[x] Reddit Comments - No video file for SIL: ${e.message}`);
+      return "";
+    })
+    .then((url) => {
+      rec.icon.removeAttribute("aria-busy");
+      if (url) {
+        rec.url = url;
+        return toggleSilMedia(rec);
+      }
+      showSilToast(rec.icon, "Could not find the video file, nothing copied");
+      return undefined;
+    });
+}
+
+/**
+ * Selects an image, or takes it out if it was selected, then copies the
+ * rebuilt text and says so. If the copy fails the selection is put back, so
+ * the icons keep matching the clipboard.
+ * @param {!Object} rec The image's record.
+ * @return {!Promise<void>} Resolves once done.
+ */
+function toggleSilMedia(rec) {
+  rec.selected = !rec.selected;
+  const title = headDiv.querySelector(".pmTitle").textContent;
+  return copyText(silText(silPageOrder(), silSubreddit(), title))
+    .then(() => (rec.selected ? "copied" : "removed"))
+    .catch((e) => {
+      logX(`[x] Reddit Comments - Clipboard copy failed: ${e}`);
+      rec.selected = !rec.selected;
+      return "";
+    })
+    .then((done) => {
+      // Every selected icon's hover text holds the count
+      const count = silRecords.filter((other) => other.selected).length;
+      for (const other of silRecords) drawSilIcon(other, count);
+      let message = "Could not copy to the clipboard";
+      if (done) message = `SIL instruction ${done}, ${silCount(count)}`;
+      showSilToast(rec.icon, message);
+    });
+}
+
+/**
+ * Finds the subreddit for the SIL tag: the name after /r/ in the page's
+ * address, else the post's own (eg on /comments/<id>).
+ * @return {string} The name, without "r/".
+ */
+function silSubreddit() {
+  const named = location.pathname.match(/^\/r\/([^/]+)/);
+  if (named) return named[1];
+  return postEl.getAttribute("subreddit-name") || "";
+}
+
+/**
+ * Puts text on the clipboard. Without GM_setClipboard (eg in a test page)
+ * falls back to the browser's own, which needs a recent click.
+ * @param {string} text The text.
+ * @return {!Promise<void>} Rejects if the copy failed.
+ */
+function copyText(text) {
+  if (typeof GM_setClipboard === "function") {
+    GM_setClipboard(text, "text/plain");
+    return Promise.resolve();
+  }
+  // Absent on pages not served securely
+  if (!navigator.clipboard) return Promise.reject(new Error("no clipboard"));
+  return navigator.clipboard.writeText(text);
+}
+
+/**
+ * Shows a short message above an icon, or below it when there is no room,
+ * replacing any earlier one. It goes in newSpace because tiles cut off
+ * whatever sticks out of them.
+ * @param {!HTMLElement} icon The icon.
+ * @param {string} message The message.
+ */
+function showSilToast(icon, message) {
+  // Hidden (icons turned off, comment folded) while a video was looked up
+  if (!icon.offsetParent) return;
+  let toast = document.getElementById("silToast");
+  if (!toast) {
+    toast = makeEl("div");
+    toast.id = "silToast";
+    toast.setAttribute("role", "status");
+    newSpace.appendChild(toast);
+  }
+  toast.textContent = message;
+  const gap = 4;
+  const at = icon.getBoundingClientRect();
+  const space = newSpace.getBoundingClientRect();
+  const width = toast.offsetWidth;
+  const height = toast.offsetHeight;
+  // Centered on the icon, but within the window
+  const maxLeft = document.documentElement.clientWidth - width - gap;
+  const middle = at.left + at.width / 2 - width / 2;
+  const left = Math.max(gap, Math.min(middle, maxLeft));
+  let top = at.top - height - gap;
+  if (top < 0) top = at.bottom + gap;
+  toast.style.left = `${left - space.left}px`;
+  toast.style.top = `${top - space.top}px`;
+  clearTimeout(silToastTimer);
+  silToastTimer = setTimeout(() => toast.remove(), silToastTime);
+}
+
 /**
  * Adds a link, showing its own URL, on a line of its own in contentDiv.
  * @param {string} href The link target.
@@ -695,14 +1121,18 @@ function appendLink(href) {
 }
 
 /**
- * Adds a video (or player) to contentDiv, in a size-limiting wrapper.
- * @param {!Element} child The video or player element.
+ * Adds the post's video to contentDiv, in a size-limiting wrapper with a SIL
+ * icon.
+ * @param {!Element} child The video element, or Reddit's player itself.
+ * @param {!Element} player Reddit's player for the video.
+ * @param {string=} src The video file, for a player that doesn't name one.
  */
-function addVideo(child) {
-  const pDiv = document.createElement("div");
-  pDiv.className = "vidDiv";
+function addVideo(child, player, src) {
+  // Reddit's player fills its wrapper until fitPlayer() knows its size
+  const pDiv = makeEl("div", child === player ? "vidDiv" : "vidDiv silFit");
   pDiv.appendChild(child);
   contentDiv.appendChild(pDiv);
+  addSilVideo(pDiv, "post", player, src);
 }
 
 /** Hides Reddit's own app, which keeps trying to show the original page. */
@@ -979,6 +1409,19 @@ function relocateGallery(gc) {
     tile.appendChild(imgA);
     imgA.appendChild(image);
     tiles.push(tile);
+    // The page shows a preview copy: SIL gets the original and the caption,
+    // both elsewhere in the same slide
+    const slide = el.closest("li");
+    const original =
+      slide && slide.querySelector('img[src^="https://i.redd.it/"]');
+    const caption =
+      slide && slide.querySelector("gallery-caption[image-caption]");
+    addSilIcon(tile, {
+      kind: "post",
+      number: tiles.length,
+      caption: caption ? caption.getAttribute("image-caption") : "",
+      url: original ? original.src : src
+    });
   }
   if (tiles.length === 0) {
     logX("[.] Reddit Comments II - Awaiting gallery images");
@@ -1025,13 +1468,13 @@ function relocateVideo(player) {
     // Not sure what this is, but I've repeatedly failed to reloacte
     // this as a "plain" video. Give up and stuff the Reddit player in
     logX("[3] Reddit Comments II - Adding full Reddit video player");
-    addVideo(player);
+    addVideo(player, player);
     fitPlayer(player);
   } else {
     logX("[3] Reddit Comments II - Content type: Video");
     // Relocating the original video didn't work at all
     // We'll make a new, clean video tag and just move the source over
-    addVideo(makeVideoTag(src, null));
+    addVideo(makeVideoTag(src, null), player, src);
   }
   return true;
 }
@@ -1080,7 +1523,8 @@ function relocatePackagedVideo(player) {
     b.source.dimensions.height > a.source.dimensions.height ? b : a
   );
   logX("[3] Reddit Comments II - Content type: Packaged video");
-  addVideo(makeVideoTag(best.source.url, player.getAttribute("poster")));
+  const poster = player.getAttribute("poster");
+  addVideo(makeVideoTag(best.source.url, poster), player);
   return true;
 }
 
@@ -1240,6 +1684,26 @@ function hlsVideoFiles(master) {
 }
 
 /**
+ * Finds the tallest MP4 behind a Reddit HLS master playlist, whatever its
+ * size (hlsVideoFiles() may settle for a smaller one). It has no sound:
+ * Reddit keeps that in a separate file.
+ * @param {string} master The master playlist URL.
+ * @return {!Promise<string>} The MP4's URL. Rejects if there is none.
+ */
+function hlsTallestFile(master) {
+  const url = corsVideoUrl(master);
+  return fetchPlaylist(url)
+    .then((text) => {
+      const streams = hlsStreams(text, url);
+      return streams.length ? hlsMediaFile(streams[0].uri) : null;
+    })
+    .then((found) => {
+      if (!found) throw new Error("Unknown HLS layout");
+      return found.file;
+    });
+}
+
+/**
  * Appends one chunk to a SourceBuffer.
  * @param {!SourceBuffer} buf The buffer (not updating).
  * @param {!Uint8Array} chunk The bytes.
@@ -1353,7 +1817,13 @@ function loadHlsWhenNear(vid, master, onFail) {
  * @return {function()} The callback.
  */
 function swapBack(standIn, original) {
-  return () => standIn.replaceWith(original);
+  return () => {
+    // A bare player has no width of its own for a box to shrink to
+    if (/^shreddit-player/i.test(original.tagName)) {
+      standIn.parentNode.classList.remove("silFit");
+    }
+    standIn.replaceWith(original);
+  };
 }
 
 /**
@@ -1376,9 +1846,11 @@ function relocateHlsVideo(player) {
   if (!isHlsUrl(master)) return false;
   logX("[3] Reddit Comments II - Content type: HLS video");
   const vid = makeVideoTag(null, player.getAttribute("poster"));
-  addVideo(vid);
+  addVideo(vid, player);
   loadHlsWhenNear(vid, master, () => {
-    vid.parentNode.replaceChildren(player);
+    // Swap only the video: the wrapper also holds its SIL icon
+    vid.parentNode.classList.remove("silFit");
+    vid.replaceWith(player);
     fitPlayer(player);
   });
   return true;
@@ -1402,6 +1874,8 @@ function fitPlayer(player) {
     player.style.aspectRatio = `${vid.videoWidth} / ${vid.videoHeight}`;
     vid.style.setProperty("width", "100%", "important");
     vid.style.setProperty("object-fit", "contain", "important");
+    // The wrapper can now shrink to the video, with the SIL icon on it
+    player.parentNode.classList.add("silFit");
     return true;
   };
   if (fit()) return;
@@ -1415,8 +1889,9 @@ function fitPlayer(player) {
 /**
  * Replaces each Reddit player in a comment's text with a plain video tag,
  * dropping everything Reddit wraps around it (figure, link, sizing divs,
- * loaders). A figure's caption, if any, is kept below the video. Players
- * marked `gif` loop and play on their own, muted; others start unmuted.
+ * loaders), and gives it a SIL icon. A figure's caption, if any, is kept
+ * below the video. Players marked `gif` loop and play on their own, muted;
+ * others start unmuted.
  * @param {!Element} text The comment's text div.
  */
 function plainCommentVideos(text) {
@@ -1446,9 +1921,18 @@ function plainCommentVideos(text) {
     let outer = player.closest("figure") || player.closest("a") || player;
     if (!text.contains(outer) || outer === text) outer = player;
     const cap = outer.querySelector("figcaption");
-    outer.replaceWith(vid);
-    if (cap) vid.after(makeEl("div", "cmtVidCap", cap.textContent.trim()));
-    // If that fails, Reddit's own player goes back
+    const box = makeEl("div", "silFit");
+    outer.replaceWith(box);
+    box.appendChild(vid);
+    // A GIF is played as an MP4 made from it: SIL gets the GIF itself
+    const file = silCommentFile(player.closest("a"));
+    if (player.hasAttribute("gif") && /\.gif(\?|$)/i.test(file)) {
+      addSilIcon(box, { kind: "comment", number: 0, caption: "", url: file });
+    } else {
+      addSilVideo(box, "comment", player);
+    }
+    if (cap) box.after(makeEl("div", "cmtVidCap", cap.textContent.trim()));
+    // If that fails, Reddit's own player goes back, inside the box
     if (hls) loadHlsWhenNear(vid, url, swapBack(vid, outer));
   }
 }
@@ -1498,11 +1982,20 @@ function relocateSingleImage(img) {
     }
   }
 
-  contentDiv.appendChild(imgA);
+  const box = makeEl("div", "silFit");
+  box.appendChild(imgA);
+  contentDiv.appendChild(box);
   const newImg = document.createElement("img");
   newImg.src = src;
   newImg.className = "pmMedia";
   imgA.appendChild(newImg);
+  // SIL gets the original, not the preview copy shown, and never the
+  // blurred copy of a spoiler post
+  const href = postEl.getAttribute("content-href") || "";
+  const url = href.startsWith("https://i.redd.it/") ? href : src;
+  if (!/[?&]blur=/.test(url)) {
+    addSilIcon(box, { kind: "post", number: 1, caption: "", url });
+  }
   return true;
 }
 
@@ -1811,6 +2304,7 @@ function scanComments() {
     sortComments();
     applyComFilter();
     updateOpCount();
+    addSilCommentToggle();
   }
   // Reddit loads the next batch of comments when this element scrolls into
   // view, which never happens while the app is hidden. Show it below ours.
@@ -1889,6 +2383,7 @@ function moveOneComment(com) {
     text.appendChild(makeEl("i", "pmGone", "[deleted]"));
   }
   plainCommentVideos(text);
+  addSilCommentImages(text);
   sanitizeLinks(text);
   rec.body.appendChild(text);
 
@@ -4001,6 +4496,45 @@ function blockerStyles() {
   `;
 }
 
+/**
+ * Styles for the Simple Image Library toggle, icons and toast.
+ * @return {string} The CSS.
+ */
+function silStyles() {
+  return `
+    /* Reddit styles every button: start from nothing */
+    .silIcon { all: unset; }
+    /* No taller than the slider, so the media bar keeps its height */
+    .silIcon {
+        display: block; flex: none; width: 16px; height: 16px;
+        cursor: pointer; color: #808080;
+    }
+    .silIcon:focus-visible { outline: 2px solid #1a4fb5; }
+    .silIcon svg { display: block; width: 100%; height: 100%; }
+    .silLogo { fill: none; stroke: currentColor; stroke-width: 2.5; }
+    .silCheck circle { fill: #1f9d3a; }
+    .silCheck path { fill: none; stroke: white; stroke-width: 3; }
+    .silOn .silToggle, .silPick { color: #f07800; }
+    /* The box around an image, with its icon in the corner. The pale
+       backing keeps the icon visible on any image. */
+    .silBox { position: relative; }
+    .silFit { width: fit-content; max-width: 100%; }
+    .silPick {
+        position: absolute; top: 4px; right: 4px; z-index: 1;
+        background: rgba(255, 255, 255, 0.9); border-radius: 3px;
+        box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.9);
+    }
+    .silPick[aria-pressed="true"] { border-radius: 50%; }
+    .silPick[aria-busy] { cursor: progress; opacity: 0.5; }
+    #newSpace:not(.silOn) .silPick { display: none; }
+    #silToast {
+        position: absolute; z-index: 10; padding: 3px 8px;
+        background: #333; color: white; border-radius: 4px;
+        font-size: 12px; white-space: nowrap; pointer-events: none;
+    }
+  `;
+}
+
 /** Adds the post page's styles. */
 function setStyles() {
   const style = document.createElement("style");
@@ -4076,6 +4610,7 @@ function setStyles() {
     .pmMediaBar .ldgOpen {
         height: 20px; min-height: 0; line-height: 18px;
     }
+    ${silStyles()}
     #newGallery { display: flex; flex-wrap: wrap; gap: 6px; }
     .tilesz { width: var(--pmTile); height: var(--pmTile); }
     .tile {
