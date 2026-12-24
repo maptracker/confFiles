@@ -21,8 +21,8 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/?*
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
-// @description   Colorizes posts and comments by count
-// @version       1.11
+// @description   Compact lists of posts, comments and user pages, colored by score and age
+// @version       1.12
 // @grant         GM_openInTab
 // @grant         GM_setClipboard
 // ==/UserScript==
@@ -82,6 +82,10 @@ const scheduleScan = batchCalls(scanComments, 200);
 const wallRetryKey = "redditCommentsWallRetries";
 const wallRetryMax = 10;
 
+// On every page, also those left as they are: a page reached from them must
+// load normally for this script to run on it
+keepPageLoads();
+
 // Start the handler for this page type, then the general page tweaks
 if (identifyContext() !== "wall") setTimeout(modifyDoc, 3000);
 
@@ -94,10 +98,44 @@ function modifyDoc() {
 }
 
 /**
+ * Makes going to another Reddit page load it as usual, whether by a link, a
+ * drop-down menu or an automatic retry. Reddit's own script would fetch the
+ * page and put it in the part of the document that we hide: the address would
+ * change, but not what is shown.
+ */
+function keepPageLoads() {
+  // Reddit's script listens for "navigate". With "capture", Firefox calls ours
+  // first, whichever was added first; Chromium goes by the order added, so
+  // there this only works if our script starts first. Reddit still sees changes
+  // that stay in the document: #fragments, and addresses set by its own code.
+  if (window.navigation) {
+    const stopReddit = (e) => {
+      // Events of the stand-in below can't be stopped, and needn't be
+      if (e.destination.sameDocument || !e.stopImmediatePropagation) return;
+      e.stopImmediatePropagation();
+    };
+    window.navigation.addEventListener("navigate", stopReddit, {
+      capture: true
+    });
+  }
+  // For browsers without that event (and at times in Firefox), Reddit has a
+  // stand-in that watches for clicks on links, except those marked like this
+  const markLink = (e) => {
+    const link = e.composedPath().find((el) => el.matches && el.matches("a"));
+    if (!link || !link.href) return;
+    const [page] = window.location.href.split("#");
+    if (link.hash && link.href.split("#")[0] === page) return;
+    link.setAttribute("data-navigation-ignore", "1");
+  };
+  window.addEventListener("click", markLink, { capture: true });
+}
+
+/**
  * Works out what kind of page this is and starts the matching handler.
  * @return {?string} "wall" (login or humanity check), "post", "feed" (the
  *     front page, or a New layout subreddit page), "listing" (an Old layout
- *     subreddit page), or null for pages handled only by modifyDoc().
+ *     subreddit page), "user" (a user's Overview, Posts or Comments tab), or
+ *     null for pages handled only by modifyDoc().
  */
 function identifyContext() {
   if (/^\/login\/?/.test(window.location.pathname)) {
@@ -111,8 +149,15 @@ function identifyContext() {
   // Any other page means a previous wall (if any) was got past
   sessionStorage.removeItem(wallRetryKey);
 
-  const isComment = /\/comments\//.test(window.location.pathname);
+  const isComment = isPostPath(window.location.pathname);
   const isNew = /^www\./.test(window.location.hostname);
+  const user = userPageInfo(window.location.pathname);
+  if (user && isNew) {
+    // Started from a timeout so that every top-level declaration of this
+    // script is initialized first.
+    setTimeout(() => startUserPage(user, 0), 0);
+    return "user";
+  }
   if (isComment && isNew) {
     // New Reddit comment page. Started from a timeout so that every
     // top-level declaration of this script is initialized first.
@@ -146,6 +191,30 @@ function identifyContext() {
   }
   // Does not look like this page has content we're prepared to deal with
   return null;
+}
+
+/**
+ * Works out which tab of a user's pages an address is for.
+ * @param {string} path The address's path.
+ * @return {?{name: string, tab: string}} The user's name, and "overview",
+ *     "submitted" or "comments"; null for any other page, including the
+ *     user's other tabs and posts on their profile.
+ */
+function userPageInfo(path) {
+  const found = path.match(/^\/user\/([^/]+)(?:\/(submitted|comments))?\/?$/);
+  if (!found) return null;
+  return { name: found[1], tab: found[2] || "overview" };
+}
+
+/**
+ * Whether an address is for a post's (comments) page. A user's Comments tab,
+ * /user/<name>/comments/, isn't one; a post on their profile,
+ * /user/<name>/comments/<id>/, is.
+ * @param {string} path The address's path.
+ * @return {boolean} True for a post page.
+ */
+function isPostPath(path) {
+  return /\/comments\//.test(path) && !userPageInfo(path);
 }
 
 /**
@@ -291,7 +360,9 @@ function goToPage(dest) {
 const postInfo = { ms: NaN, ageH: NaN, author: null };
 // Every relocated comment, in arrival order. Each is a record: el (the
 // comment's div), body (its own header and text), kids (its replies' div),
-// score, order (arrival), ms (creation time), parent (record or null).
+// score, order (arrival), ms (creation time), parent (record or null), masked
+// (whether the user style hides it; see applyComFilter()). Also used for a
+// user's Comments tab, where parent and kids are always null.
 const postComs = [];
 // Comment bar settings: the lowest score shown; how a comment below it
 // with shown replies looks ("dim" or "hide"); sibling order ("top", "page"
@@ -340,7 +411,7 @@ function startPostPage() {
   for (const size of Object.values(mediaSizes)) {
     newSpace.style.setProperty(size.prop, savedSize(size) + "px");
   }
-  newSpace.classList.toggle("silOn", savedSilState());
+  setSilRoot(newSpace);
   headDiv = makeEl("div");
   headDiv.id = "pmHead";
   newSpace.appendChild(headDiv);
@@ -430,7 +501,7 @@ function userLink(name, className, prefix) {
   if (!name || name === "[deleted]") {
     return makeEl("span", className + " pmGone", "[deleted]");
   }
-  const a = makeLink(`/user/${name}/`, (prefix || "") + name);
+  const a = makeLink(userTabUrl(name, "submitted"), (prefix || "") + name);
   a.className = className;
   return a;
 }
@@ -751,36 +822,55 @@ function silTitle(rec, postTitle, numbered) {
 }
 
 /**
- * Builds the clipboard text for SIL from the selected media: the post's own
- * media (titled, tagged with the subreddit), then media from comments (bare
- * URLs, untagged).
+ * Builds the clipboard text for SIL from the selected media: the posts' own
+ * media (titled, in a tagged block for each subreddit), then media from
+ * comments (bare URLs, untagged).
  * @param {!Array<{kind: string, number: number, caption: string,
- *     url: string, selected: boolean}>} records All media on the page.
+ *     url: string, selected: boolean, subreddit: (string|undefined),
+ *     title: (string|undefined)}>} records All media on the page.
  *     `kind` is "post" or "comment"; `number` is the position in the post
  *     (from 1; unused for comments); `caption` is "" when absent. Post media
- *     are sorted by number, comment media stay in the order given.
- * @param {string} subreddit The subreddit's name, without "r/".
- * @param {string} postTitle The post's title.
+ *     are sorted by number, comment media stay in the order given. In a list
+ *     of posts, each record is the only one of its post, and has that post's
+ *     `subreddit` and `title`; these replace the next two arguments.
+ * @param {string} subreddit The subreddit's name, without "r/"; "" if the
+ *     page isn't from one subreddit.
+ * @param {string} postTitle The post's title; "" if the page isn't a post.
  * @return {string} The text, ending in a line break.
  */
 function silText(records, subreddit, postTitle) {
   const picked = records.filter((rec) => rec.selected);
-  const header = [...silHeader, `TAG=Reddit/${subreddit}`].join("\n");
-  if (picked.length === 0) return `${header}\n${silNoneNote}\n`;
+  const header = silHeader.join("\n");
+  const tagLine = (sub) => `TAG=Reddit/${sub}`;
+  const pageTag = subreddit ? `\n${tagLine(subreddit)}` : "";
+  if (picked.length === 0) return `${header}${pageTag}\n${silNoneNote}\n`;
   const post = picked
     .filter((rec) => rec.kind === "post")
     .sort((a, b) => a.number - b.number);
   const comment = picked.filter((rec) => rec.kind === "comment");
-  const numbered = post.filter((rec) => !silCleanTitle(rec.caption)).length > 1;
-  // Blocks are separated by a blank line
-  const blocks = [header];
+  // Media with a title of their own are alone in their post: no number
+  const numbered =
+    post.filter((rec) => !rec.title && !silCleanTitle(rec.caption)).length > 1;
+  // One list for each subreddit, in the order they first appear
+  const bySub = new Map();
   for (const rec of post) {
-    const title = silQuote(silTitle(rec, postTitle, numbered));
-    blocks.push(`${title}\n${rec.url}`);
+    const sub = rec.subreddit || subreddit;
+    let title = silTitle(rec, postTitle, numbered);
+    if (rec.title) title = silTitle(rec, rec.title, false);
+    if (!bySub.has(sub)) bySub.set(sub, []);
+    bySub.get(sub).push(`${silQuote(title)}\n${rec.url}`);
   }
-  // The closing tag directly follows the header if nothing is between them
-  if (post.length === 0) blocks[0] += "\nTAG=";
-  else blocks.push("TAG=");
+  // Blocks are separated by a blank line, but the first tag directly follows
+  // the header, and so does the closing tag if nothing is between them. A tag
+  // replaces the one before it, so only the last needs closing.
+  const blocks = [];
+  for (const [sub, items] of bySub) blocks.push(tagLine(sub), ...items);
+  if (post.length > 0) {
+    blocks[0] = `${header}\n${blocks[0]}`;
+    blocks.push("TAG=");
+  } else {
+    blocks.push(header + (pageTag && `${pageTag}\nTAG=`));
+  }
   blocks.push(...comment.map((rec) => rec.url));
   return blocks.join("\n\n") + "\n";
 }
@@ -792,6 +882,10 @@ const silStateKey = "redditSilShortcuts";
 // Every image or video with an icon: the records silText() takes, plus
 // `icon`, the icon's button, and for videos `findUrl` (see addSilIcon()).
 const silRecords = [];
+// The element holding all the icons, and the toast: newSpace on a post page and
+// a user's Comments tab, the ledger on a user's Posts tab. Its class silOn
+// shows the icons.
+let silRoot = null;
 // Milliseconds a toast stays up
 const silToastTime = 2500;
 let silToastTimer = 0;
@@ -824,6 +918,17 @@ function savedSilState() {
 }
 
 /**
+ * Sets the element that will hold the SIL icons, showing or hiding them as
+ * last left. Needed before any other SIL part is built.
+ * @param {!HTMLElement} root The element; see silRoot.
+ */
+function setSilRoot(root) {
+  silRoot = root;
+  root.classList.add("silRoot");
+  root.classList.toggle("silOn", savedSilState());
+}
+
+/**
  * Draws one of the SIL icon shapes.
  * @param {string} name A key of silShapes.
  * @return {!SVGElement} The drawing.
@@ -850,10 +955,10 @@ function buildSilToggle() {
   const but = makeEl("button", "silIcon silToggle");
   but.type = "button";
   but.title = "Toggle Simple Image Library shortcuts";
-  but.setAttribute("aria-pressed", newSpace.classList.contains("silOn"));
+  but.setAttribute("aria-pressed", silRoot.classList.contains("silOn"));
   but.appendChild(silSvg("logo"));
   but.addEventListener("click", () => {
-    const isOn = newSpace.classList.toggle("silOn");
+    const isOn = silRoot.classList.toggle("silOn");
     but.setAttribute("aria-pressed", isOn);
     try {
       localStorage.setItem(silStateKey, isOn ? "on" : "off");
@@ -895,13 +1000,46 @@ function addSilIcon(box, info) {
  * @param {string=} src The video file, for a player that doesn't name one.
  */
 function addSilVideo(box, kind, player, src = "") {
-  const findUrl = () => {
-    const url = playerVideoUrl(player) || src;
-    if (isHlsUrl(url)) return hlsTallestFile(url);
-    if (/^https?:/.test(url)) return Promise.resolve(url);
-    return Promise.reject(new Error("the player names no video file"));
-  };
+  const findUrl = () => silVideoFile(player, src);
   addSilIcon(box, { kind, number: 1, caption: "", url: "", findUrl });
+}
+
+/**
+ * Looks up the best file of a video.
+ * @param {?Element} player Reddit's player for the video, if found.
+ * @param {string=} src The video file, for a player that doesn't name one.
+ * @return {!Promise<string>} The file's URL. Rejects if there is none.
+ */
+function silVideoFile(player, src = "") {
+  const url = (player && playerVideoUrl(player)) || src;
+  if (isHlsUrl(url)) return hlsTallestFile(url);
+  if (/^https?:/.test(url)) return Promise.resolve(url);
+  return Promise.reject(new Error("the player names no video file"));
+}
+
+/**
+ * Gives a ledger row a SIL icon, ahead of everything else in its title cell,
+ * if the post is a single image or video. Galleries get none, nor do Imgur
+ * links to a page instead of a file.
+ * @param {!Object} info The post (see postFromShreddit).
+ * @param {!HTMLElement} titleCell The row's title cell.
+ */
+function addSilRowIcon(info, titleCell) {
+  const { media, post, sub, title } = info;
+  if (!media || media.images + media.videos !== 1) return;
+  const rec = { kind: "post", number: 1, caption: "", url: "" };
+  Object.assign(rec, { subreddit: sub, title });
+  if (/^(jpe?g|png|gif|webp|mp4|webm)$/.test(urlExtension(media.url))) {
+    rec.url = media.url;
+  } else if (urlHost(media.url) === "v.redd.it") {
+    // Reddit's player stays in the hidden feed
+    rec.findUrl = () => silVideoFile(post.querySelector(playerSelector));
+  } else {
+    return;
+  }
+  const box = makeEl("span", "ldgSil");
+  titleCell.prepend(box);
+  addSilIcon(box, rec);
 }
 
 /**
@@ -942,7 +1080,7 @@ function addSilCommentImages(text) {
 
 /**
  * Puts the SIL toggle in the comment bar once a comment has media, on posts
- * without a media bar to hold it.
+ * without a media bar to hold it and on a user's Comments tab.
  */
 function addSilCommentToggle() {
   if (newSpace.querySelector(".silToggle")) return;
@@ -951,12 +1089,14 @@ function addSilCommentToggle() {
 }
 
 /**
- * Lists the records in page order, for silText(). Comments loaded later can
- * belong above earlier ones. Sorting comments only sets the CSS `order`, so
- * this is always Reddit's order.
+ * Lists the records in Reddit's order, for silText(). On a post page that is
+ * the page's: comments loaded later can belong above earlier ones, and
+ * sorting comments only sets the CSS `order`. Sorting the ledger does move
+ * its rows, but their records were added in Reddit's order.
  * @return {!Array<!Object>} The records.
  */
 function silPageOrder() {
+  if (silRoot === ledger.root) return [...silRecords];
   /* jshint bitwise: false */
   const after = Node.DOCUMENT_POSITION_FOLLOWING;
   return [...silRecords].sort((a, b) =>
@@ -1029,7 +1169,8 @@ function pickSilMedia(rec) {
  */
 function toggleSilMedia(rec) {
   rec.selected = !rec.selected;
-  const title = headDiv.querySelector(".pmTitle").textContent;
+  // Media in a list of posts have their own title
+  const title = headDiv ? headDiv.querySelector(".pmTitle").textContent : "";
   return copyText(silText(silPageOrder(), silSubreddit(), title))
     .then(() => (rec.selected ? "copied" : "removed"))
     .catch((e) => {
@@ -1044,18 +1185,23 @@ function toggleSilMedia(rec) {
       let message = "Could not copy to the clipboard";
       if (done) message = `SIL instruction ${done}, ${silCount(count)}`;
       showSilToast(rec.icon, message);
+      // In the ledger, a selected row mustn't stay hidden behind a copy of it
+      const isBuried = (other) =>
+        other.selected && other.icon.closest(".ldgCopy");
+      if (silRecords.some(isBuried)) applyLedgerFilters();
     });
 }
 
 /**
  * Finds the subreddit for the SIL tag: the name after /r/ in the page's
  * address, else the post's own (eg on /comments/<id>).
- * @return {string} The name, without "r/".
+ * @return {string} The name, without "r/"; "" on a user's page, where each
+ *     record has its own.
  */
 function silSubreddit() {
   const named = location.pathname.match(/^\/r\/([^/]+)/);
   if (named) return named[1];
-  return postEl.getAttribute("subreddit-name") || "";
+  return (postEl && postEl.getAttribute("subreddit-name")) || "";
 }
 
 /**
@@ -1066,8 +1212,11 @@ function silSubreddit() {
  */
 function copyText(text) {
   if (typeof GM_setClipboard === "function") {
-    GM_setClipboard(text, "text/plain");
-    return Promise.resolve();
+    // In a promise, so that an error it throws is a rejection too
+    return new Promise((resolve) => {
+      GM_setClipboard(text, "text/plain");
+      resolve();
+    });
   }
   // Absent on pages not served securely
   if (!navigator.clipboard) return Promise.reject(new Error("no clipboard"));
@@ -1076,8 +1225,8 @@ function copyText(text) {
 
 /**
  * Shows a short message above an icon, or below it when there is no room,
- * replacing any earlier one. It goes in newSpace because tiles cut off
- * whatever sticks out of them.
+ * replacing any earlier one. It goes in silRoot because tiles and rows cut
+ * off whatever sticks out of them.
  * @param {!HTMLElement} icon The icon.
  * @param {string} message The message.
  */
@@ -1089,20 +1238,23 @@ function showSilToast(icon, message) {
     toast = makeEl("div");
     toast.id = "silToast";
     toast.setAttribute("role", "status");
-    newSpace.appendChild(toast);
+    silRoot.appendChild(toast);
   }
   toast.textContent = message;
   const gap = 4;
   const at = icon.getBoundingClientRect();
-  const space = newSpace.getBoundingClientRect();
+  const space = silRoot.getBoundingClientRect();
   const width = toast.offsetWidth;
   const height = toast.offsetHeight;
   // Centered on the icon, but within the window
   const maxLeft = document.documentElement.clientWidth - width - gap;
+  // A user page's banner covers the top of the window
+  const banner = document.getElementById("usrBanner");
+  const minTop = banner ? banner.offsetHeight : 0;
   const middle = at.left + at.width / 2 - width / 2;
   const left = Math.max(gap, Math.min(middle, maxLeft));
   let top = at.top - height - gap;
-  if (top < 0) top = at.bottom + gap;
+  if (top < minTop) top = at.bottom + gap;
   toast.style.left = `${left - space.left}px`;
   toast.style.top = `${top - space.top}px`;
   clearTimeout(silToastTimer);
@@ -2080,6 +2232,33 @@ function barGroup(label, ...kids) {
 }
 
 /**
+ * Builds the score chart filter for a comment bar. updateHistogram() draws
+ * the bars.
+ * @return {!HTMLSpanElement} The chart, with its label and "all".
+ */
+function buildScoreChart() {
+  const histo = makeEl("span");
+  histo.id = "pmHisto";
+  histo.title = "Click a bar: show comments scoring at least that much";
+  histo.addEventListener("click", histoClick);
+  const all = makeEl("span", "pmAll", "all");
+  all.title = "Show every comment";
+  all.addEventListener("click", () => setComThreshold(-Infinity));
+  return barGroup("Score", histo, all);
+}
+
+/**
+ * Builds the place for the number of comments shown, which applyComFilter()
+ * fills in.
+ * @return {!HTMLSpanElement} The empty note.
+ */
+function buildCommentNote() {
+  const note = makeEl("span", "pmNote");
+  note.id = "pmComNote";
+  return note;
+}
+
+/**
  * The sticky bar above the comments: score chart filter, how parents of
  * shown comments look, sort order, collapse all, the count shown, and the
  * post title (to keep it in view while reading).
@@ -2088,13 +2267,6 @@ function barGroup(label, ...kids) {
 function buildCommentBar() {
   const bar = makeEl("div");
   bar.id = "pmComBar";
-  const histo = makeEl("span");
-  histo.id = "pmHisto";
-  histo.title = "Click a bar: show comments scoring at least that much";
-  histo.addEventListener("click", histoClick);
-  const all = makeEl("span", "pmAll", "all");
-  all.title = "Show every comment";
-  all.addEventListener("click", () => setComThreshold(-Infinity));
   const parents = makeSeg(
     [
       ["dim", "dim"],
@@ -2130,16 +2302,14 @@ function buildCommentBar() {
     }
     collapse.textContent = close ? "expand all" : "collapse all";
   });
-  const note = makeEl("span", "pmNote");
-  note.id = "pmComNote";
   const pin = makeEl("span", "pmPin", postEl.getAttribute("post-title") || "");
   bar.append(
     makeEl("b", "", "Comments"),
-    barGroup("Score", histo, all),
+    buildScoreChart(),
     barGroup("Parents", parents),
     barGroup("Sort", sort),
     collapse,
-    note,
+    buildCommentNote(),
     pin
   );
   return bar;
@@ -2157,8 +2327,15 @@ function setComThreshold(thresh) {
 /**
  * Hides comments below the score cutoff. A hidden comment whose replies
  * are shown stays as context: dimmed, or (with "hide") just its rail.
+ * Comments the user style hides whole (only on a user's page, where they have
+ * a subreddit) count in the total, but not as shown.
  */
 function applyComFilter() {
+  // With our own hiding undone, what is still hidden is masked
+  for (const rec of postComs) rec.el.classList.remove("cmtOut");
+  for (const rec of postComs) {
+    rec.masked = getComputedStyle(rec.el).display === "none";
+  }
   const keep = new Set(postComs.filter((rec) => rec.score >= comView.thresh));
   const context = new Set();
   for (const rec of keep) {
@@ -2175,8 +2352,9 @@ function applyComFilter() {
   const note = document.getElementById("pmComNote");
   if (note) {
     const cut = comView.thresh > -Infinity;
+    const count = [...keep].filter((rec) => !rec.masked).length;
     note.textContent =
-      `${keep.size} of ${postComs.length} comments` +
+      `${count} of ${postComs.length} comments` +
       (cut ? ` (≥ ${fmtFull(comView.thresh)} pts)` : "");
   }
   updateHistogram();
@@ -2190,7 +2368,10 @@ function applyComFilter() {
 function updateHistogram() {
   const histo = document.getElementById("pmHisto");
   if (!histo) return;
-  const ranked = postComs.map((rec) => rec.score).sort((a, b) => b - a);
+  const ranked = postComs
+    .filter((rec) => !rec.masked)
+    .map((rec) => rec.score)
+    .sort((a, b) => b - a);
   const n = ranked.length;
   const nb = Math.min(n, histoBars);
   const logMax = Math.log10(Math.max(2, ranked[0] || 2)) + 0.3;
@@ -2369,23 +2550,13 @@ function moveOneComment(com) {
   setDataAttr(rec.body, "author", author);
   rec.body.appendChild(buildCommentHead(rec, author, score));
 
-  // The comment text
-  const text = makeEl("div", "cmtText");
   // Only the comment's own text: a deleted comment has none, and a plain
   // descendant search would take its first reply's text instead
   const comVal = ownCommentPart(com, '[slot="comment"]')[0];
-  const kid1 = comVal && comVal.firstElementChild;
-  if (kid1) {
-    // Skip Reddit's intermediate div and take everything inside it
-    while (kid1.firstChild) text.appendChild(kid1.firstChild);
-  } else {
-    // Deleted and removed comments come without text
-    text.appendChild(makeEl("i", "pmGone", "[deleted]"));
-  }
-  plainCommentVideos(text);
-  addSilCommentImages(text);
-  sanitizeLinks(text);
-  rec.body.appendChild(text);
+  // Reddit's intermediate div is skipped. Deleted and removed comments come
+  // without text
+  const inner = comVal && comVal.firstElementChild;
+  rec.body.appendChild(buildCommentText(inner, "[deleted]"));
 
   // Replies not loaded yet ("N more replies"), below the loaded ones
   const moreReplies = findMoreReplies(com);
@@ -2422,6 +2593,47 @@ function moveOneComment(com) {
 }
 
 /**
+ * Builds a comment's text: Reddit's own elements, moved, with plain videos,
+ * SIL icons and clean links.
+ * @param {?Element|undefined} source The element holding the text, if any.
+ * @param {string} missing What to show without one.
+ * @return {!HTMLDivElement} The text.
+ */
+function buildCommentText(source, missing) {
+  const text = makeEl("div", "cmtText");
+  if (source) text.append(...source.childNodes);
+  else text.appendChild(makeEl("i", "pmGone", missing));
+  plainCommentVideos(text);
+  addSilCommentImages(text);
+  sanitizeLinks(text);
+  return text;
+}
+
+/**
+ * Builds the triangle that folds and unfolds a comment.
+ * @param {!Object} rec The comment's record.
+ * @return {!HTMLSpanElement} The toggle.
+ */
+function buildFoldToggle(rec) {
+  const tog = makeEl("span", "cmtTog", "▾");
+  tog.title = "Fold";
+  tog.addEventListener("click", () =>
+    setCollapsed(rec, !rec.el.classList.contains("cmtClosed"))
+  );
+  return tog;
+}
+
+/**
+ * Builds a comment's score chip.
+ * @param {number} score The score, or NaN if hidden.
+ * @return {!HTMLSpanElement} The chip.
+ */
+function buildScoreChip(score) {
+  const text = isNaN(score) ? "?" : fmtFull(score);
+  return makeChip(text, countStyle(score), "Score");
+}
+
+/**
  * Builds a comment's header row: fold toggle, score, author (OP marked),
  * and how long after the post it came.
  * @param {!Object} rec The comment's record.
@@ -2431,14 +2643,9 @@ function moveOneComment(com) {
  */
 function buildCommentHead(rec, author, score) {
   const head = makeEl("div", "cmtHead");
-  const tog = makeEl("span", "cmtTog", "▾");
-  tog.title = "Fold";
-  tog.addEventListener("click", () =>
-    setCollapsed(rec, !rec.el.classList.contains("cmtClosed"))
-  );
   head.append(
-    tog,
-    makeChip(isNaN(score) ? "?" : fmtFull(score), countStyle(score), "Score"),
+    buildFoldToggle(rec),
+    buildScoreChip(score),
     userLink(author, "cmtAuth")
   );
   if (author && author === postInfo.author && author !== "[deleted]") {
@@ -2471,6 +2678,8 @@ function buildCommentHead(rec, author, score) {
 function setCollapsed(rec, closed) {
   rec.el.classList.toggle("cmtClosed", closed);
   rec.body.querySelector(".cmtTog").textContent = closed ? "▸" : "▾";
+  // On a user's page there are no replies
+  if (!rec.kids) return;
   const n = rec.kids.querySelectorAll(".cmt").length;
   rec.body.querySelector(".cmtHidden").textContent =
     closed && n ? `(${n} ${n === 1 ? "reply" : "replies"} hidden)` : "";
@@ -2521,11 +2730,595 @@ function markDone(com) {
 }
 
 /* -------------------------------------------------------------------
+ * User pages, New layout: a banner about the user, with links to their
+ * Posts and Comments tabs, pinned above the ledger (Posts) or the list of
+ * comments. That list looks like a post page's, but is flat, and says which
+ * post each comment is on. The Overview, which only merges the two tabs,
+ * moves on to Posts, unless the profile is hidden or empty.
+ * ------------------------------------------------------------------- */
+
+// The tabs linked from the banner: the last part of the address, and label
+const userTabs = [
+  ["submitted", "Posts"],
+  ["comments", "Comments"]
+];
+// Sort orders of a user's posts and comments. Reddit starts with New
+const userSorts = ["hot", "new", "top"];
+// Karma is colored as a score this many times smaller
+const postKarmaScale = 100;
+const commentKarmaScale = 1000;
+// How many times, a second apart, to look for a part of the page
+const userTriesMax = 10;
+// Everything around a New layout feed: Reddit's header and side columns, and
+// whatever is beside the feed on its way up (banner, title, tabs). :has()
+// only looks at descendants, so the feed itself must be excluded by name: on
+// the front page it is a child of main, and hiding it stops Reddit's loader
+// from ever seeing the viewport
+const feedSurroundings = `
+    reddit-header-large, #left-sidebar-container, #right-sidebar-container,
+    #subgrid-container > :not(shreddit-feed, :has(shreddit-feed)),
+    main#main-content > :not(shreddit-feed, :has(shreddit-feed)),
+    main#main-content :has(shreddit-feed)
+      > :not(shreddit-feed, :has(shreddit-feed))`;
+
+/**
+ * The address of one of a user's tabs.
+ * @param {string} name The user's name.
+ * @param {string} tab "submitted" or "comments".
+ * @return {string} The path.
+ */
+function userTabUrl(name, tab) {
+  return `/user/${name}/${tab}/`;
+}
+
+/**
+ * Waits for a user page's feed, then adds the banner and the ledger (Posts)
+ * or list of comments, or moves on from the Overview to Posts. A page without
+ * a feed (eg an error message) is left as it is.
+ * @param {{name: string, tab: string}} user See userPageInfo().
+ * @param {number} tries How many times this was tried already.
+ */
+function startUserPage(user, tries) {
+  const feed = document.querySelector("shreddit-feed");
+  const isOverview = user.tab === "overview";
+  const hasItems =
+    !!feed && !!feed.querySelector("shreddit-post, shreddit-profile-comment");
+  if (isOverview && hasItems) {
+    // Replaces this page in the history, so Back doesn't return to it
+    window.location.replace(userTabUrl(user.name, "submitted"));
+    return;
+  }
+  const isEmpty = !!feed && !!feed.querySelector("#empty-feed-content");
+  if (!hasItems && !isEmpty && tries < userTriesMax) {
+    logX("[.] Reddit Comments - Awaiting the user's feed");
+    setTimeout(() => startUserPage(user, tries + 1), 1000);
+    return;
+  }
+  if (!feed) {
+    logX("[x] Reddit Comments - User page without a feed");
+    return;
+  }
+  logX(`[1] Reddit Comments - User page: ${user.name}, ${user.tab}`);
+  setUserStyles();
+  document.body.prepend(buildUserBanner(user));
+  if (isOverview) return;
+  const isPosts = user.tab === "submitted";
+  const sorting = userSorting(user);
+  // Nothing in one of Top's time ranges: keep the bar, to pick another
+  if (hasItems || sorting.showRange) {
+    if (isPosts) startUserLedger(userLedgerPage(user.name, sorting));
+    else startUserComments(sorting);
+  } else if (!isEmpty) {
+    // Neither items nor Reddit's message about that
+    addUserNote(isPosts ? "No posts" : "No comments");
+  }
+}
+
+/**
+ * Adds a line of text below the banner, on a page without a list.
+ * @param {string} text The text.
+ */
+function addUserNote(text) {
+  document.getElementById("usrBanner").after(makeEl("div", "usrNote", text));
+}
+
+/**
+ * Works out how a user's Posts or Comments tab is sorted. The sort and time
+ * range are both in the address's parameters: ?sort=top&t=year.
+ * @param {{name: string, tab: string}} user See userPageInfo().
+ * @return {{sorts: !Array<!Object>, showRange: boolean, range: string}} The
+ *     sort orders and time range, as in ledgerPage.
+ */
+function userSorting({ name, tab }) {
+  const param = new URLSearchParams(window.location.search).get("sort") || "";
+  let sort = "new";
+  if (userSorts.includes(param.toLowerCase())) sort = param.toLowerCase();
+  const isTop = sort === "top";
+  const base = userTabUrl(name, tab);
+  return {
+    sorts: userSorts.map((s) => ({
+      label: s[0].toUpperCase() + s.slice(1),
+      // Few users have a top post of the past day, Top's usual range
+      href: `${base}?sort=${s}${s === "top" ? "&t=all" : ""}`,
+      selected: s === sort
+    })),
+    showRange: isTop,
+    range: isTop ? pageRange() || "all" : ""
+  };
+}
+
+/**
+ * The hours spanned by the age colors on a user's page: a year, as these
+ * pages go back years, unless a time range is picked.
+ * @param {string} range The time range, or "".
+ * @return {number} The hours.
+ */
+function userAgeHours(range) {
+  return topRangeHours[range] || topRangeHours.year;
+}
+
+/**
+ * Describes a user's Posts tab for the ledger.
+ * @param {string} name The user's name.
+ * @param {!Object} sorting See userSorting().
+ * @return {!Object} The page details (see ledgerPage).
+ */
+function userLedgerPage(name, sorting) {
+  const page = {
+    name: `u/${name}`,
+    openMax: openBatchSize,
+    markFrom: startCount(),
+    isUser: true
+  };
+  return Object.assign(page, sorting);
+}
+
+/**
+ * Builds the ledger of a user's posts, below the banner.
+ * @param {!Object} page See userLedgerPage().
+ */
+function startUserLedger(page) {
+  // Reddit's message about an empty list stays, below the ledger
+  openFeedLedger(page, userAgeHours(page.range), "#empty-feed-content");
+}
+
+/**
+ * Builds the list of a user's comments, below the banner, and adds to it as
+ * Reddit's loader fetches more. It is a #newSpace, like a post page's, so it
+ * shares that page's styles, score filter and SIL icons. Reddit's feed stays
+ * in the page below it: see setUserCommentStyles().
+ * @param {!Object} sorting See userSorting().
+ */
+function startUserComments(sorting) {
+  setStyles();
+  setUserCommentStyles();
+  newSpace = makeEl("div");
+  newSpace.id = "newSpace";
+  setSilRoot(newSpace);
+  commentDiv = makeEl("div", "cmtList");
+  commentDiv.id = "commentDiv";
+  newSpace.append(buildUserCommentBar(sorting), commentDiv);
+  document.getElementById("usrBanner").after(newSpace);
+  const scan = () => scanUserComments(userAgeHours(sorting.range));
+  scan();
+  // scanUserComments() only does this after adding comments
+  if (postComs.length === 0) applyComFilter();
+  // Not delayed, as other scans are: until a new batch is in our list, the
+  // elements that load the one after it are near the window, and would do so
+  // over and over
+  new MutationObserver(scan).observe(document.body, {
+    childList: true,
+    subtree: true
+  });
+}
+
+/**
+ * The sticky bar above a user's comments: score chart filter, sort orders
+ * (each loads Reddit's own page) with Top's time range, the count shown, and
+ * the Tor button. addSilCommentToggle() adds to it.
+ * @param {!Object} sorting See userSorting().
+ * @return {!HTMLDivElement} The bar.
+ */
+function buildUserCommentBar({ sorts, showRange, range }) {
+  const bar = makeEl("div");
+  bar.id = "pmComBar";
+  const links = makeEl("span", "pmSeg");
+  for (const { label, href, selected } of sorts) {
+    const link = makeLink(href, label.toLowerCase());
+    if (selected) link.setAttribute("aria-current", "page");
+    links.appendChild(link);
+  }
+  const sort = barGroup("Sort", links);
+  if (showRange) sort.append(buildRangeSelect(range, "comments"));
+  const tor = makeTorButton();
+  tor.classList.add("usrTor");
+  bar.append(
+    makeEl("b", "", "Comments"),
+    buildScoreChart(),
+    sort,
+    buildCommentNote(),
+    tor
+  );
+  return bar;
+}
+
+/**
+ * Adds every comment in a user's feed that isn't in our list yet.
+ * @param {number} ageSpan Hours spanned by the age colors.
+ */
+function scanUserComments(ageSpan) {
+  let added = 0;
+  for (const com of document.querySelectorAll(
+    "shreddit-feed shreddit-profile-comment"
+  )) {
+    if (doneComs.has(com)) continue;
+    doneComs.add(com);
+    // Batches can overlap
+    const id = com.getAttribute("comment-id");
+    if (id && comLookup.has(id)) continue;
+    const rec = buildUserComment(com, ageSpan);
+    if (id) comLookup.set(id, rec);
+    postComs.push(rec);
+    commentDiv.appendChild(rec.el);
+    added++;
+  }
+  // Going on would change the page, which causes another scan
+  if (added === 0) return;
+  logX(`[+] Reddit Comments - ${added} new, ${postComs.length} in all`);
+  applyComFilter();
+  addSilCommentToggle();
+}
+
+/**
+ * Reads what a user's page says about a comment, besides its text.
+ * @param {!Element} com The shreddit-profile-comment element.
+ * @return {{score: number, ms: number, href: string, sub: string,
+ *     title: string, postHref: string, isOp: boolean, replyTo: ?string}}
+ *     The score (NaN if not found), time (ms since 1970), link to the
+ *     comment, subreddit ("u_<name>" for a post on a user's profile), post's
+ *     title and link, whether the user wrote the post too, and whom the
+ *     comment answers: null if the post itself, "" if the name is gone.
+ */
+function userCommentInfo(com) {
+  const actions = com.querySelector("shreddit-comment-action-row");
+  const time = com.querySelector("faceplate-timeago[ts]");
+  const post = com.querySelector("h2 a[href]");
+  const href = com.getAttribute("href") || "";
+  const [, kind, place] = href.match(/^\/(r|user)\/([^/]+)/) || [];
+  let sub = place || "";
+  if (kind === "user") sub = `u_${place}`;
+  // "<user> replied to <other user>", or "<user> commented"
+  const credit = com.querySelector('[id^="poster-info-"]');
+  let replyTo = null;
+  if (credit) {
+    // Its own words only: a name could hold the same text
+    const own = [...credit.childNodes].filter(
+      (node) => node.nodeType === Node.TEXT_NODE
+    );
+    if (own.some((node) => /replied to/.test(node.data))) {
+      const names = credit.querySelectorAll('a[href^="/user/"]');
+      replyTo = names.length > 1 ? names[1].textContent.trim() : "";
+    }
+  }
+  return {
+    score: actions ? numAttr(actions, "score") : NaN,
+    ms: parseStamp((time && time.getAttribute("ts")) || ""),
+    href,
+    sub,
+    title: post ? post.textContent.trim() : "",
+    postHref: post ? post.getAttribute("href") : href,
+    isOp: !!com.querySelector("shreddit-comment-author-modifier-icon[op]"),
+    replyTo
+  };
+}
+
+/**
+ * Rebuilds one of a user's comments in our layout. Its div has the subreddit
+ * the user style masks by, but never the author: that would hide everything
+ * on a masked user's page.
+ * @param {!Element} com The shreddit-profile-comment element.
+ * @param {number} ageSpan Hours spanned by the age colors.
+ * @return {!Object} The comment's record (see postComs), not yet in it.
+ */
+function buildUserComment(com, ageSpan) {
+  const info = userCommentInfo(com);
+  const rec = {
+    el: makeEl("div", "cmt"),
+    body: makeEl("div", "cmtBody"),
+    // Replies aren't listed
+    kids: null,
+    score: isNaN(info.score) ? 0 : info.score,
+    order: postComs.length,
+    ms: info.ms,
+    parent: null
+  };
+  setDataAttr(rec.el, "subreddit", info.sub);
+  const text = com.querySelector('[id$="-post-rtjson-content"]');
+  rec.body.append(
+    buildUserCommentHead(rec, info, ageSpan),
+    buildCommentText(text, "[no text found]")
+  );
+  rec.el.appendChild(rec.body);
+  return rec;
+}
+
+/**
+ * Builds the header row of one of a user's comments: fold toggle, score, age,
+ * subreddit, the post's title, OP tag, whom it answers, and a link to the
+ * comment in its post.
+ * @param {!Object} rec The comment's record.
+ * @param {!Object} info See userCommentInfo().
+ * @param {number} ageSpan Hours spanned by the age colors.
+ * @return {!HTMLDivElement} The row.
+ */
+function buildUserCommentHead(rec, info, ageSpan) {
+  const head = makeEl("div", "cmtHead usrHead");
+  head.append(buildFoldToggle(rec), buildScoreChip(info.score));
+  if (!isNaN(info.ms)) {
+    const hours = (Date.now() - info.ms) / 3.6e6;
+    const colors = colorStyle(gradStyle(hours / ageSpan));
+    head.appendChild(makeChip(fmtAge(hours), colors, fmtDate(info.ms), true));
+  }
+  if (info.sub) {
+    const sub = makeLink(`/r/${info.sub}/`, `r/${info.sub}`);
+    sub.className = "pmSub";
+    head.appendChild(sub);
+  }
+  const title = info.title || "(no title)";
+  const post = makeLink(commentsUrl(info.postHref), title);
+  post.className = "usrPost";
+  post.title = title;
+  head.appendChild(post);
+  if (info.isOp) {
+    const tag = makeTag("OP", "pmOp");
+    tag.title = "Also wrote the post";
+    head.appendChild(tag);
+  }
+  if (info.replyTo !== null) {
+    const reply = makeEl("span", "usrReply", "replied to ");
+    reply.appendChild(userLink(info.replyTo, "cmtAuth"));
+    head.appendChild(reply);
+  }
+  const context = makeLink(commentsUrl(info.href), "context");
+  context.className = "usrContext";
+  context.title = "This comment in its post";
+  head.appendChild(context);
+  return head;
+}
+
+/**
+ * Adds the styles of a user's list of comments that differ from a post
+ * page's, and hides Reddit's feed. Two parts of the feed stay, just below our
+ * list, for more comments to load when they scroll into view: its loader, and
+ * the elements around the last few comments of each batch, whose name says
+ * they do the same. Those are shrunk to a line, without the comment.
+ */
+function setUserCommentStyles() {
+  const trigger = "shreddit-feed-load-more-observer";
+  const style = document.createElement("style");
+  style.textContent = `
+    shreddit-feed > :not(
+      faceplate-partial, faceplate-batch, ${trigger}, #empty-feed-content
+    ),
+    shreddit-feed > faceplate-batch > :not(${trigger}),
+    shreddit-feed ${trigger} > * {
+        display: none ! important;
+    }
+    shreddit-feed ${trigger} { display: block; height: 1px; }
+    ${selectStyles()}
+    /* Below the banner, which is pinned too */
+    #newSpace #pmComBar { top: 36px; }
+    #newSpace { padding-bottom: 10px; }
+    #pmComBar .usrTor { margin-left: auto; }
+    /* Reddit's page gives these a margin and a taller box */
+    #pmComBar .ldgSelect { margin: 0 0 0 3px; min-height: 0; }
+    /* One line: a long title is cut short, nothing else is */
+    .usrHead { white-space: nowrap; }
+    .usrHead > * { flex: none; }
+    #newSpace .usrPost {
+        flex: 0 1 auto; min-width: 0; overflow: hidden;
+        text-overflow: ellipsis; font-weight: 600; color: #1a1a1a;
+    }
+    .usrReply { color: #888; }
+    #newSpace .usrContext { font-size: 11px; }
+  `;
+  document.head.appendChild(style);
+}
+
+/**
+ * Builds the banner: avatar, name, cake day, karma and tabs. What the page
+ * doesn't hold yet is added once it does.
+ * @param {{name: string, tab: string}} user See userPageInfo().
+ * @return {!HTMLDivElement} The banner.
+ */
+function buildUserBanner(user) {
+  const banner = makeEl("div");
+  banner.id = "usrBanner";
+  const tabs = makeEl("span", "usrTabs");
+  for (const [tab, label] of userTabs) {
+    const link = makeLink(userTabUrl(user.name, tab), label);
+    if (tab === user.tab) link.setAttribute("aria-current", "page");
+    tabs.appendChild(link);
+  }
+  // One place for each value, so they keep their order however late they are
+  const slots = {};
+  for (const key of ["avatar", "display", "cakeDay", "karma"]) {
+    slots[key] = makeEl("span", "usrSlot");
+  }
+  banner.append(
+    slots.avatar,
+    makeEl("b", "usrName", `u/${user.name}`),
+    slots.display,
+    slots.cakeDay,
+    slots.karma,
+    tabs
+  );
+  fillUserBanner(slots, user.name, 0);
+  return banner;
+}
+
+/**
+ * Fills in the banner's values from Reddit's page, trying again for a while
+ * for those not found. Reddit's own copies may be hidden by then: only their
+ * text and attributes are read.
+ * @param {!Object<string, !HTMLElement>} slots The banner's empty places, by
+ *     value; see buildUserBanner().
+ * @param {string} name The user's name.
+ * @param {number} tries How many times this was tried already.
+ */
+function fillUserBanner(slots, name, tries) {
+  const parts = {
+    avatar: userAvatar,
+    display: () => userDisplayName(name),
+    cakeDay: userCakeDay,
+    karma: userKarma
+  };
+  const missing = [];
+  for (const key of Object.keys(parts)) {
+    if (slots[key].hasChildNodes()) continue;
+    const found = parts[key]();
+    if (found) slots[key].append(...found);
+    else missing.push(key);
+  }
+  if (missing.length === 0) return;
+  if (tries >= userTriesMax) {
+    logX(`[x] Reddit Comments - Not found: ${missing.join(", ")}`);
+    return;
+  }
+  setTimeout(() => fillUserBanner(slots, name, tries + 1), 1000);
+}
+
+/**
+ * Finds the user's picture.
+ * @return {?Array<!Node>} The banner's copy, or null if not found.
+ */
+function userAvatar() {
+  const icon = document.querySelector("img#profile-icon");
+  const src = icon && icon.getAttribute("src");
+  if (!src) return null;
+  const img = makeEl("img", "usrAvatar");
+  img.src = src;
+  img.alt = "";
+  return [img];
+}
+
+/**
+ * Finds the name the user chose to show.
+ * @param {string} name The user's real name.
+ * @return {?Array<!Node>} The name, empty if it is just the real one, or
+ *     null if not found.
+ */
+function userDisplayName(name) {
+  const h1 = document.querySelector('h1[data-testid="profile-display-name"]');
+  const text = h1 ? h1.textContent.replace(/\s+/g, " ").trim() : "";
+  if (!text) return null;
+  // An empty text node still marks the value as found
+  const isSame = text.toLowerCase() === name.toLowerCase();
+  return [document.createTextNode(isSame ? "" : text)];
+}
+
+/**
+ * Finds the day the user joined.
+ * @return {?Array<!Node>} The date, or null if not found.
+ */
+function userCakeDay() {
+  const time = document.querySelector('time[data-testid="cake-day"]');
+  const ms = time ? Date.parse(time.getAttribute("datetime")) : NaN;
+  if (isNaN(ms)) return null;
+  // The date is given as midnight UTC: local time could be the day before
+  const date = new Date(ms).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC"
+  });
+  const el = makeEl("span", "", `Joined ${date}`);
+  el.title = `Cake day, ${fmtAge((Date.now() - ms) / 3.6e6)} ago`;
+  return [el];
+}
+
+/**
+ * Finds the user's karma, which Reddit gives in the hover text of the total,
+ * eg "84923 post karma, 13692 comment karma".
+ * @return {?Array<!Node>} The two numbers with their labels, or null if not
+ *     found.
+ */
+function userKarma() {
+  const total = document.querySelector('[data-testid="karma-number"]');
+  const tip = total && total.closest("faceplate-tooltip");
+  if (!tip) return null;
+  const read = (kind) => {
+    const found = tip.textContent.match(
+      new RegExp(`(-?[\\d,]+)\\s+${kind}\\s+karma`)
+    );
+    return found ? Number(found[1].replace(/,/g, "")) : NaN;
+  };
+  const post = read("post");
+  const comment = read("comment");
+  if (isNaN(post) || isNaN(comment)) return null;
+  return [
+    makeChip(fmtFull(post), countStyle(post / postKarmaScale), "Post karma"),
+    " post",
+    makeChip(
+      fmtFull(comment),
+      countStyle(comment / commentKarmaScale),
+      "Comment karma"
+    ),
+    " comment karma"
+  ].map((part) =>
+    typeof part === "string" ? document.createTextNode(part) : part
+  );
+}
+
+/** Adds the banner's styles, and hides what it replaces of Reddit's page. */
+function setUserStyles() {
+  const style = document.createElement("style");
+  style.textContent = `
+    ${blockerStyles()}
+    ${feedSurroundings} {
+        display: none ! important;
+    }
+    ${chipStyles()}
+    /* Above the ledger, whose own bar is pinned below this */
+    #usrBanner {
+        position: sticky; top: 0; z-index: 4; box-sizing: border-box;
+        display: flex; align-items: center; gap: 12px;
+        height: 36px; padding: 0 10px; white-space: nowrap;
+        background: white; color: #1a1a1a; border-bottom: 1px solid #ccc;
+        font: 13px/1.35 system-ui, sans-serif;
+    }
+    .usrSlot { display: inline-flex; align-items: center; gap: 4px; }
+    .usrSlot:empty { display: none; }
+    /* Full-length avatars are tall: show the head */
+    .usrAvatar {
+        display: block; width: 30px; height: 30px; margin: 0;
+        border-radius: 4px; object-fit: cover; object-position: top;
+    }
+    .usrName { font-size: 15px; }
+    .usrNote { padding: 10px; font: 14px/1.35 system-ui, sans-serif; }
+    .usrTabs {
+        display: inline-flex; border: 1px solid #999; border-radius: 3px;
+        overflow: hidden;
+    }
+    #usrBanner .usrTabs a {
+        padding: 1px 12px; color: #1a1a1a; background: white;
+        text-decoration: none;
+    }
+    #usrBanner .usrTabs a + a { border-left: 1px solid #999; }
+    #usrBanner .usrTabs a:hover { background: #e0e6ff; }
+    #usrBanner .usrTabs a[aria-current] { background: #333; color: white; }
+  `;
+  document.head.appendChild(style);
+}
+
+/* -------------------------------------------------------------------
  * Ledger: listing pages as a table-like list, one row per post
  * - Front page (New layout), in both of Reddit's views (Card and Compact).
  *   Reddit's feed stays in the page with its posts hidden, so its loader
  *   sits just below the last row and still fetches more posts when
  *   scrolled into view.
+ * - Subreddit pages and users' Posts tabs (New layout), the same way. On
+ *   the latter, copies of a post share one row (see mergeCopies()).
  * - Subreddit pages (Old layout), which are static: the rows are built
  *   once, with Reddit's prev and next links below them.
  * -------------------------------------------------------------------
@@ -2645,7 +3438,7 @@ const ledgerColumns = [
     width: "42px",
     hideWith: "ldgNoUp"
   },
-  { label: "Age", key: "age", cls: "ldgR", width: "42px" },
+  { label: "Age", key: "age", cls: "ldgR", width: "62px" },
   {
     label: "Subreddit",
     key: "sortSub",
@@ -2655,22 +3448,37 @@ const ledgerColumns = [
   },
   { label: "", key: null, cls: "", width: "calc(var(--ldgThumbW) + 6px)" },
   { label: "Title", key: "sortTitle", cls: "", width: "minmax(0, 1fr)" },
-  { label: "Author", key: "sortAuthor", cls: "", width: "140px" }
+  {
+    label: "Author",
+    key: "sortAuthor",
+    cls: "ldgColAuth",
+    width: "140px",
+    hideWith: "ldgNoAuth"
+  }
 ];
 // The ledger's parts, once built
 const ledger = { root: null, bar: null, hdr: null, rows: null };
-// What the page is: set by startLedger() or startListingLedger(). Holds
+// What the page is: set by openFeedLedger() or startListingLedger(). Holds
 // name (shown in the bar), sorts (choices for the sort drop-down: label,
 // href, selected), showRange (whether to offer Top's time ranges), range
 // (the current "t" value, or "") and openMax (the most tabs the "Open all" /
 // "Open 25" buttons open per click: Infinity for every row shown, 0 for no
 // buttons). Pages with bookmark rows also have markFrom: the number of posts
-// before the first one on the page.
+// before the first one on the page. isUser is true for a user's posts, which
+// all have the same author.
 let ledgerPage = null;
 // Tabs per click on pages that keep loading more posts
 const openBatchSize = 25;
 // Posts between bookmark rows
 const bookmarkEvery = 25;
+// Copies of a post are at most this far apart, in ms: an hour
+const copyMaxGap = 3.6e6;
+// What a title key leaves out: punctuation, invisible characters, and ASCII
+// marks that Unicode calls symbols. Built from a string for jshint, as
+// silEmojiRun is.
+const titleKeySkips = new RegExp("[\\p{P}\\p{Cf}\\uFE0F`^~|]", "gu");
+// Reddit's video player in a post
+const playerSelector = "shreddit-player, shreddit-player-2";
 const scheduleFeedScan = batchCalls(scanFeed, 200);
 
 /** Waits for Reddit's feed, then builds the ledger and keeps it filled. */
@@ -2685,35 +3493,46 @@ function startLedger() {
   if (sub && sub[1].toLowerCase() !== "popular") name = "r/" + sub[1];
   // Feeds mixing every subreddit don't get the "Open 25" buttons
   const isMixed = !sub || /^(popular|all)$/i.test(sub[1]);
-  ledgerPage = {
+  const page = {
     name,
     sorts: feedSortChoices(),
     showRange: /\/top\/?$/.test(window.location.pathname),
     range: pageRange(),
     openMax: isMixed ? 0 : openBatchSize
   };
-  if (!isMixed) ledgerPage.markFrom = startCount();
-  ledgerAgeHours = topRangeHours[ledgerPage.range] || topRangeHours.day;
+  if (!isMixed) page.markFrom = startCount();
+  openFeedLedger(page, topRangeHours[page.range] || topRangeHours.day);
+  return true;
+}
+
+/**
+ * Builds the ledger for a New layout feed, and adds rows as Reddit's loader
+ * fetches more posts.
+ * @param {!Object} page The page details (see ledgerPage).
+ * @param {number} ageHours Hours spanned by the age colors.
+ * @param {string=} keep Selector for a part of the feed to leave shown,
+ *     besides its loader.
+ */
+function openFeedLedger(page, ageHours, keep) {
+  ledgerPage = page;
+  ledgerAgeHours = ageHours;
   logX(`[1] Reddit Comments - Building ledger, age scale ${ledgerAgeHours}h`);
   // Hide Reddit's posts and add our rows in one go, so the feed's loader
   // never shows at the top of the page and loads posts too early
-  // Everything beside the feed on its way up (subreddit banner, header,
-  // tabs) goes too. :has() only looks at descendants, so the feed itself
-  // must be excluded by name: on the front page it is a child of main, and
-  // hiding it stops Reddit's loader from ever seeing the viewport
-  setLedgerStyles(`
-    reddit-header-large, #left-sidebar-container, #right-sidebar-container,
-    #subgrid-container > :not(shreddit-feed, :has(shreddit-feed)),
-    main#main-content > :not(shreddit-feed, :has(shreddit-feed)),
-    shreddit-feed > :not(faceplate-partial)`);
+  setLedgerStyles(`${feedSurroundings},
+    shreddit-feed > :not(faceplate-partial${keep ? ", " + keep : ""})`);
   buildLedger();
   scanFeed();
+  if (ledgerIds.size === 0) {
+    // scanFeed() only does this after adding rows
+    updateLedgerColumns();
+    applyLedgerFilters();
+  }
   // New posts arrive as Reddit's loader fetches them
   new MutationObserver(scheduleFeedScan).observe(document.body, {
     childList: true,
     subtree: true
   });
-  return true;
 }
 
 /**
@@ -2862,16 +3681,19 @@ function updateBookmarkRows(shownRows) {
   }
 }
 
-/** Builds the (empty) ledger at the top of the page. */
+/** Builds the (empty) ledger at the top of the page, below any banner. */
 function buildLedger() {
   ledger.root = document.createElement("div");
   ledger.root.id = "ldgRoot";
+  if (ledgerPage.isUser) setSilRoot(ledger.root);
   ledger.bar = buildLedgerBar();
   ledger.hdr = buildLedgerHeader();
   ledger.rows = document.createElement("div");
   ledger.rows.id = "ldgRows";
   ledger.root.append(ledger.bar, ledger.hdr, ledger.rows);
-  document.body.insertBefore(ledger.root, document.body.firstChild);
+  const banner = document.getElementById("usrBanner");
+  if (banner) banner.after(ledger.root);
+  else document.body.prepend(ledger.root);
   setRowHeight(savedRowHeight());
   // The bar's height changes after this: parts of it are hidden once the
   // rows are in (eg the Up% strip, the reset button), and it wraps onto
@@ -2879,14 +3701,20 @@ function buildLedger() {
   new ResizeObserver(placeLedgerHeader).observe(ledger.bar);
 }
 
-/** Keeps the sticky column header just below the (sticky) control bar. */
+/**
+ * Keeps the sticky control bar just below the (sticky) banner of a user page,
+ * if there is one, and the sticky column header just below the bar.
+ */
 function placeLedgerHeader() {
-  ledger.hdr.style.top = ledger.bar.offsetHeight + "px";
+  const banner = document.getElementById("usrBanner");
+  const top = banner ? banner.offsetHeight : 0;
+  ledger.bar.style.top = top + "px";
+  ledger.hdr.style.top = top + ledger.bar.offsetHeight + "px";
 }
 
 /**
- * Builds the control bar: age and Up% filters, row height, post count,
- * reset button, and Tor button.
+ * Builds the control bar: age and Up% filters, row height, the toggle for the
+ * SIL icons (user pages only), post count, reset button, and Tor button.
  * @return {!HTMLDivElement} The bar.
  */
 function buildLedgerBar() {
@@ -2943,8 +3771,11 @@ function buildLedgerBar() {
   tor.classList.add("ldgTor");
 
   bar.append(name, buildSortSelect(ledgerPage.sorts));
-  if (ledgerPage.showRange) bar.append(buildRangeSelect());
+  if (ledgerPage.showRange) {
+    bar.append(buildRangeSelect(ledgerPage.range, "posts"));
+  }
   bar.append(ageLegend, upLegend, height);
+  if (ledgerPage.isUser) bar.append(buildSilToggle());
   bar.append(note);
   if (ledgerPage.openMax > 0) bar.append(buildOpenAll());
   bar.append(reset, tor);
@@ -3166,29 +3997,31 @@ function openBackgroundTab(url) {
  * Builds a drop-down of Top's time ranges (hour to all). Picking one loads
  * the first page of this listing with that range in the "t" URL parameter,
  * which also sets the age scale (see pageRange).
+ * @param {string} range The current time range; "" for Reddit's usual one.
+ * @param {string} what What is listed: "posts" or "comments".
  * @return {!HTMLSelectElement} The drop-down.
  */
-function buildRangeSelect() {
+function buildRangeSelect(range, what) {
   const url = new URL(window.location.href);
-  const current = ledgerPage.range || "day";
+  const current = range || "day";
   const select = document.createElement("select");
   select.id = "ldgRange";
   select.className = "ldgSelect";
-  select.title = "Top posts of the past...";
-  for (const range of Object.keys(topRangeHours)) {
+  select.title = `Top ${what} of the past...`;
+  for (const span of Object.keys(topRangeHours)) {
     const opt = document.createElement("option");
-    opt.value = range;
-    opt.textContent = range[0].toUpperCase() + range.slice(1);
-    opt.selected = range === current;
+    opt.value = span;
+    opt.textContent = span[0].toUpperCase() + span.slice(1);
+    opt.selected = span === current;
     select.appendChild(opt);
   }
-  select.addEventListener("change", () => {
+  loadOnPick(select, () => {
     // Back to the first page (Old layout paging parameters)
     for (const key of ["count", "after", "before"]) {
       url.searchParams.delete(key);
     }
     url.searchParams.set("t", select.value);
-    window.location.href = url.href;
+    return url.href;
   });
   return select;
 }
@@ -3245,10 +4078,26 @@ function buildSortSelect(choices) {
     opt.selected = selected;
     select.appendChild(opt);
   }
-  select.addEventListener("change", () => {
-    window.location.href = select.value;
-  });
+  loadOnPick(select, () => select.value);
   return select;
+}
+
+/**
+ * Makes picking from a drop-down menu load a page.
+ * @param {!HTMLSelectElement} select The menu, showing the current choice.
+ * @param {function(): string} findUrl Returns the address for the new choice.
+ */
+function loadOnPick(select, findUrl) {
+  const current = select.value;
+  // The Back button can bring this page back as it was left: it should show
+  // the choice it was loaded with
+  const reset = () => {
+    select.value = current;
+  };
+  select.addEventListener("change", () => {
+    window.addEventListener("pagehide", reset, { once: true });
+    window.location.href = findUrl();
+  });
 }
 
 /**
@@ -3318,15 +4167,18 @@ function buildLedgerHeader() {
 }
 
 /**
- * Leaves out the Subreddit column when every row is from one subreddit, and
- * the Up% column (and its filter) when no row has an upvote ratio (Old
- * layout listings don't give one).
+ * Leaves out the Subreddit column when every row is from one subreddit
+ * (except on a user's page, where nothing else would name it), the Author
+ * column on a user's page, and the Up% column (and its filter) when no row
+ * has an upvote ratio (Old layout listings don't give one).
  */
 function updateLedgerColumns() {
   const rows = ledgerPostRows();
   const subs = new Set(rows.map((row) => row.dataset.sortSub));
   const anyRatio = rows.some((row) => !isNaN(parseFloat(row.dataset.ratio)));
-  ledger.root.classList.toggle("ldgNoSub", subs.size <= 1);
+  const isUser = !!ledgerPage.isUser;
+  ledger.root.classList.toggle("ldgNoSub", subs.size <= 1 && !isUser);
+  ledger.root.classList.toggle("ldgNoAuth", isUser);
   ledger.root.classList.toggle("ldgNoUp", !anyRatio);
   const widths = ledgerColumns
     .filter((col) => !ledger.root.classList.contains(col.hideWith))
@@ -3375,24 +4227,143 @@ function addLedgerRow(info) {
 }
 
 /**
+ * Reduces a title to what is compared to find copies of a post: case,
+ * spacing and punctuation don't count. Words like "[OC]" do, and so do emoji
+ * and math signs.
+ * @param {string} title The title.
+ * @return {string} The key, or "" for an empty title.
+ */
+function titleKey(title) {
+  const text = title.normalize("NFKC").toLowerCase().replace(/\s+/g, "");
+  const key = text.replace(titleKeySkips, "");
+  // Nothing but punctuation, eg "?!": compare that
+  return key || text;
+}
+
+/**
+ * Finds the posts that are copies of one another: same title key, and no
+ * more than copyMaxGap from another post of the group. So a chain of copies
+ * can span more than that. Posts without a title or time are never copies.
+ * @param {!Array<!Object>} posts The posts, each with key (see titleKey),
+ *     time (ms since 1970, or NaN) and score. Not changed.
+ * @return {!Array<!Array<!Object>>} The groups of two or more posts, each
+ *     with the highest score first; on a tie, the earliest post.
+ */
+function groupCopies(posts) {
+  const byKey = new Map();
+  for (const post of posts) {
+    if (!post.key || isNaN(post.time)) continue;
+    if (!byKey.has(post.key)) byKey.set(post.key, []);
+    byKey.get(post.key).push(post);
+  }
+  const groups = [];
+  for (const same of byKey.values()) {
+    same.sort((a, b) => a.time - b.time);
+    let group = [];
+    let last = -Infinity;
+    for (const post of same) {
+      if (post.time - last > copyMaxGap) {
+        group = [];
+        groups.push(group);
+      }
+      group.push(post);
+      last = post.time;
+    }
+  }
+  const several = groups.filter((group) => group.length > 1);
+  // Sorting is stable, so equal scores stay in order of time
+  for (const group of several) group.sort((a, b) => b.score - a.score);
+  return several;
+}
+
+/**
+ * Shows one row for each group of copies, on a user's page: the best one that
+ * the user style doesn't hide (masked subreddit), with a marker. The others
+ * get a class of their own, which the filters leave alone. Works from scratch
+ * each time, as a post that arrives later can join a group or lead it. But a
+ * row selected for SIL stays the one shown, even if a better copy arrives:
+ * the clipboard holds that post, and only its own icon can take it out.
+ */
+function mergeCopies() {
+  const rows = ledgerPostRows();
+  for (const mark of ledger.rows.querySelectorAll(".ldgCopies")) mark.remove();
+  for (const row of rows) row.classList.remove("ldgCopy");
+  const groups = groupCopies(
+    rows.map((row) => ({
+      row,
+      key: row.dataset.titleKey,
+      time: parseFloat(row.dataset.time),
+      score: Number(row.dataset.score)
+    }))
+  );
+  if (groups.length === 0) return;
+  // With our own reasons to hide a row turned off, what's left is masking
+  ledger.root.classList.add("ldgProbe");
+  const masked = new Set(
+    rows.filter((row) => getComputedStyle(row).display === "none")
+  );
+  ledger.root.classList.remove("ldgProbe");
+  for (const group of groups) {
+    const copies = group.map((post) => post.row);
+    // Once a copy was opened by "Open 25", the others shouldn't show up
+    const lead =
+      copies.find((row) => row.classList.contains("ldgOpened")) ||
+      copies.find((row) => row.querySelector(".silPick[aria-pressed=true]")) ||
+      copies.find((row) => !masked.has(row)) ||
+      copies[0];
+    const others = copies.filter((row) => row !== lead);
+    for (const row of others) row.classList.add("ldgCopy");
+    const mark = buildCopiesTag(others, masked);
+    lead.querySelector(".ldgTitleLink").after(mark);
+  }
+}
+
+/**
+ * Builds the marker of a row that stands for several copies of a post: how
+ * many there are, eg "x3", with the hidden ones listed in the hover text.
+ * @param {!Array<!HTMLDivElement>} others The hidden copies' rows.
+ * @param {!Set<!HTMLDivElement>} masked Rows hidden by the user style.
+ * @return {!HTMLSpanElement} The marker.
+ */
+function buildCopiesTag(others, masked) {
+  const mark = makeEl("span", "ldgCopies", `x${others.length + 1}`);
+  const lines = others.map((row) => {
+    const { subreddit, score, comments, age } = row.dataset;
+    const parts = [
+      `r/${subreddit}`,
+      `${fmtFull(Number(score))} points`,
+      `${fmtFull(Number(comments))} comments`,
+      `${fmtAge(Number(age))} old`
+    ];
+    if (masked.has(row)) parts.push("masked");
+    return parts.join(", ");
+  });
+  mark.title = ["Also posted as:", ...lines].join("\n");
+  return mark;
+}
+
+/**
  * Reads what the ledger shows from a New layout post.
  * @param {!Element} post The shreddit-post element.
  * @return {!Object} The post: id, score, coms, ratio (NaN if unknown),
- *     hours (age), title, sub, author, domain, permalink, contentHref,
- *     type (as in post-type), thumb (image URL or null), media (see
- *     postMedia), flair, and tags (eg ["spoiler"]).
+ *     time (ms since 1970), hours (age), title, sub, author, domain,
+ *     permalink, contentHref, type (as in post-type), thumb (image URL or
+ *     null), media (see postMedia), flair, tags (eg ["spoiler"]), and post
+ *     (the element).
  */
 function postFromShreddit(post) {
   const attr = (key) => post.getAttribute(key) || "";
   const tags = [];
   if (post.hasAttribute("spoiler")) tags.push("spoiler");
   const flair = post.querySelector("shreddit-post-flair");
+  const stamp = attr("created-timestamp");
   return {
     id: attr("id") || attr("permalink"),
     score: Number(attr("score")) || 0,
     coms: Number(attr("comment-count")) || 0,
     ratio: parseFloat(attr("upvote-ratio")),
-    hours: postAgeHours(attr("created-timestamp")),
+    time: parseStamp(stamp),
+    hours: postAgeHours(stamp),
     title: attr("post-title"),
     sub: attr("subreddit-name"),
     author: attr("author"),
@@ -3403,7 +4374,8 @@ function postFromShreddit(post) {
     thumb: postThumbnail(post),
     media: mediaFromShreddit(post),
     flair: flair ? flair.textContent.replace(/\s+/g, " ").trim() : "",
-    tags
+    tags,
+    post
   };
 }
 
@@ -3411,7 +4383,7 @@ function postFromShreddit(post) {
  * Reads what the ledger shows from an Old layout post, mostly from its
  * data-* attributes. The Old layout has no upvote ratio.
  * @param {!HTMLDivElement} thing The post's div.thing.
- * @return {!Object} The post (see postFromShreddit).
+ * @return {!Object} The post (see postFromShreddit), without the element.
  */
 function postFromThing(thing) {
   const d = thing.dataset;
@@ -3429,6 +4401,7 @@ function postFromThing(thing) {
     score: Number(d.score) || 0,
     coms: Number(d.commentsCount) || 0,
     ratio: NaN,
+    time: Number(d.timestamp),
     hours: (Date.now() - Number(d.timestamp)) / 3.6e6,
     title: titleLink ? titleLink.textContent.trim() : "",
     sub: d.subreddit || "",
@@ -3468,7 +4441,7 @@ function thingType(d) {
  */
 function mediaFromShreddit(post) {
   const type = post.getAttribute("post-type") || "";
-  const player = post.querySelector("shreddit-player, shreddit-player-2");
+  const player = post.querySelector(playerSelector);
   const slides = post.querySelectorAll('gallery-carousel li[slot^="page-"]');
   const items = [...slides].map((slide) =>
     galleryItemKind(
@@ -3650,7 +4623,8 @@ function urlExtension(href) {
  * data-subreddit, data-author, and data-domain plus a bare domain (as on
  * shreddit-post), so the masking rules in Reddit.user.css can hide it.
  * The domain is left off for text posts (self.<sr>) and for reddit.com
- * (galleries, crossposts).
+ * (galleries, crossposts). The author is left off on a user's page, or a
+ * masked user's own page would be blank.
  * @param {!Object} info The post (see postFromShreddit).
  * @return {!HTMLDivElement} The row.
  */
@@ -3662,7 +4636,7 @@ function buildLedgerRow(info) {
   const row = document.createElement("div");
   row.className = "ldgRow";
   setDataAttr(row, "subreddit", sub);
-  setDataAttr(row, "author", author);
+  if (!ledgerPage.isUser) setDataAttr(row, "author", author);
   if (!/^self\.|^reddit\.com$/.test(domain)) {
     setDataAttr(row, "domain", domain);
     if (domain) row.setAttribute("domain", domain);
@@ -3673,6 +4647,9 @@ function buildLedgerRow(info) {
     ratio,
     age: hours,
     ageFrac: hours / ledgerAgeHours,
+    // For finding copies: ages are measured from when each row was built
+    time: info.time,
+    titleKey: titleKey(info.title),
     sortTitle: title.toLowerCase(),
     sortSub: sub.toLowerCase(),
     sortAuthor: author.toLowerCase(),
@@ -3746,12 +4723,15 @@ function buildLedgerRow(info) {
     tag.textContent = text;
     titleCell.appendChild(tag);
   }
+  if (ledgerPage.isUser) addSilRowIcon(info, titleCell);
   row.appendChild(titleCell);
 
   // Author
-  const authLink = makeLink(`/user/${author}/`, author);
+  const authLink = makeLink(userTabUrl(author, "submitted"), author);
   authLink.className = "ldgAuth";
-  row.appendChild(ledgerCell(authLink, null));
+  const authCell = ledgerCell(authLink, null);
+  authCell.classList.add("ldgColAuth");
+  row.appendChild(authCell);
   return row;
 }
 
@@ -3925,7 +4905,7 @@ function postThumbnail(post) {
   );
   const src = img && !isIconImage(img) && smallestSource(img, 200);
   if (src) return src;
-  const player = post.querySelector("shreddit-player, shreddit-player-2");
+  const player = post.querySelector(playerSelector);
   return player ? player.getAttribute("poster") : null;
 }
 
@@ -4090,8 +5070,13 @@ function fracToRatio(frac) {
   return 1 - frac * (1 - upMin);
 }
 
-/** Hides rows that fail a filter, and updates the count and reset button. */
+/**
+ * Hides rows that fail a filter, and updates the count and reset button. On a
+ * user's page, first merges copies of a post into one row; a filter then
+ * judges the group by that row.
+ */
 function applyLedgerFilters() {
+  if (ledgerPage.isUser) mergeCopies();
   const rows = ledgerPostRows();
   for (const row of rows) {
     const old = Number(row.dataset.ageFrac) > ledgerFilters.age;
@@ -4102,9 +5087,12 @@ function applyLedgerFilters() {
   const shownRows = shownLedgerRows();
   const shown = shownRows.length;
   updateBookmarkRows(shownRows);
-  // Rows already opened by "Open 25" are counted apart
-  const opened = ledger.rows.querySelectorAll(".ldgOpened").length;
-  const total = rows.length - opened;
+  // Copies count as one post with the row that stands for them, and rows
+  // already opened by "Open 25" are counted apart
+  const single = rows.filter((row) => !row.classList.contains("ldgCopy"));
+  const isOpened = (row) => row.classList.contains("ldgOpened");
+  const opened = single.filter(isOpened).length;
+  const total = single.length - opened;
   const note = document.getElementById("ldgNote");
   if (shown === total) {
     note.textContent = `${total} posts`;
@@ -4230,11 +5218,7 @@ function setLedgerStyles(hidden) {
         background: #fafafa; font-size: 12px;
     }
     .ldgName { font-weight: bold; font-size: 14px; }
-    .ldgSelect {
-        font: inherit; font-size: 12px; padding: 0 2px; height: 20px;
-        border: 1px solid #999; border-radius: 3px;
-        background: white; color: black; cursor: pointer;
-    }
+    ${selectStyles()}
     .ldgLegend, .ldgGroup { display: inline-flex; align-items: center; gap: 4px; }
     .ldgStrip {
         display: inline-flex; height: 14px; border-radius: 3px;
@@ -4282,7 +5266,10 @@ function setLedgerStyles(hidden) {
     #ldgHdr .ldgR { text-align: right; }
     .ldgRow { height: var(--ldgRowH); border-bottom: 1px solid #eee; }
     .ldgRow:hover { background: #f6f8ff; }
-    .ldgRow.ldgHidden, .ldgRow.ldgOpened { display: none ! important; }
+    /* ldgProbe: briefly off, to see what the user style hides */
+    #ldgRoot:not(.ldgProbe) .ldgRow:is(.ldgHidden, .ldgOpened, .ldgCopy) {
+        display: none ! important;
+    }
     /* Bookmark rows: thin, across every column */
     .ldgMark {
         padding: 1px 6px; font-size: 11px; line-height: 14px;
@@ -4296,7 +5283,8 @@ function setLedgerStyles(hidden) {
         white-space: nowrap; text-overflow: ellipsis;
     }
     /* Columns left out (see updateLedgerColumns) */
-    #ldgRoot.ldgNoUp .ldgColUp, #ldgRoot.ldgNoSub .ldgColSub {
+    #ldgRoot.ldgNoUp .ldgColUp, #ldgRoot.ldgNoSub .ldgColSub,
+    #ldgRoot.ldgNoAuth .ldgColAuth {
         display: none ! important;
     }
     .ldgRow > .ldgNum {
@@ -4360,6 +5348,13 @@ function setLedgerStyles(hidden) {
         font-size: 10px; font-weight: bold; padding: 0 4px; line-height: 15px;
         border-radius: 3px; background: #444; color: white;
     }
+    /* Number of copies of a post that the row stands for */
+    .ldgCopies {
+        flex: none; white-space: nowrap; cursor: help;
+        font-size: 11px; font-weight: 600; line-height: 15px; padding: 0 4px;
+        border: 1px solid #b9c3ee; border-radius: 3px;
+        background: #e8ecff; color: #334;
+    }
     /* Right-justified, next to the numbers; long names end in "..." */
     .ldgSubCell { justify-content: flex-end; }
     #ldgRoot .ldgSub {
@@ -4373,6 +5368,13 @@ function setLedgerStyles(hidden) {
         font-size: 10px; line-height: 15px;
         padding: 0 5px; border: 1px solid #ccc; border-radius: 3px;
         color: #666;
+    }
+    ${ledgerPage.isUser ? silStyles() : ""}
+    /* In a ledger row: in line with the title, not over a picture */
+    .ldgSil { flex: none; }
+    .silRoot:not(.silOn) .ldgSil { display: none; }
+    .ldgSil .silPick {
+        position: static; background: none; box-shadow: none;
     }
     /* Prev and next links, below the rows (Old layout listings) */
     #ldgPages { display: flex; gap: 10px; padding: 10px; }
@@ -4758,7 +5760,7 @@ function sanitizeLinks(root) {
     if (lnk.hostname === myDomain) {
       // If the link is to a comments page, sort by top unless a sort is set.
       // URL keeps the parameter ahead of any #fragment.
-      if (/\/comments\//.test(lnk.pathname)) {
+      if (isPostPath(lnk.pathname)) {
         const url = new URL(lnk.href);
         if (!url.searchParams.has("sort")) {
           url.searchParams.set("sort", "top");
@@ -4845,6 +5847,37 @@ function openAllStyles() {
 }
 
 /**
+ * Styles for the chips built by makeChip().
+ * @return {string} The CSS.
+ */
+function chipStyles() {
+  return `
+    .pmChip {
+        display: inline-block; padding: 0 5px; border-radius: 3px;
+        font-size: 12px; font-weight: 600; line-height: 18px;
+        white-space: nowrap; font-variant-numeric: tabular-nums;
+    }
+    .pmChip.pmSmall {
+        font-size: 10px; font-weight: 400; line-height: 14px; padding: 0 3px;
+    }
+  `;
+}
+
+/**
+ * Styles for the sort and time range drop-downs.
+ * @return {string} The CSS.
+ */
+function selectStyles() {
+  return `
+    .ldgSelect {
+        font: inherit; font-size: 12px; padding: 0 2px; height: 20px;
+        border: 1px solid #999; border-radius: 3px;
+        background: white; color: black; cursor: pointer;
+    }
+  `;
+}
+
+/**
  * CSS against Reddit's blocking dialogs (eg the "Mature Content" banner),
  * shared by the post page and the ledger. Reddit's own head style sets
  * .rpl-scroll-lock { overflow: hidden !important } on body while one is
@@ -4893,7 +5926,7 @@ function silStyles() {
     }
     .silPick[aria-pressed="true"] { border-radius: 50%; }
     .silPick[aria-busy] { cursor: progress; opacity: 0.5; }
-    #newSpace:not(.silOn) .silPick { display: none; }
+    .silRoot:not(.silOn) .silPick { display: none; }
     #silToast {
         position: absolute; z-index: 10; padding: 3px 8px;
         background: #333; color: white; border-radius: 4px;
@@ -4918,14 +5951,7 @@ function setStyles() {
     #newSpace a:hover { text-decoration: underline; }
 
     /* Small pieces: chips (numbers), tags (flair), buttons */
-    .pmChip {
-        display: inline-block; padding: 0 5px; border-radius: 3px;
-        font-size: 12px; font-weight: 600; line-height: 18px;
-        white-space: nowrap; font-variant-numeric: tabular-nums;
-    }
-    .pmChip.pmSmall {
-        font-size: 10px; font-weight: 400; line-height: 14px; padding: 0 3px;
-    }
+    ${chipStyles()}
     .pmTag {
         display: inline-block; font-size: 10px; font-weight: 700;
         padding: 0 5px; border-radius: 3px; line-height: 16px;
@@ -5041,6 +6067,14 @@ function setStyles() {
     }
     .pmSeg button:last-child { border-right: 0; }
     .pmSeg button.pmOn { background: #333; color: white; }
+    /* The same with links */
+    #newSpace .pmSeg a {
+        font-size: 12px; line-height: 18px; padding: 0 7px;
+        background: white; color: #1a1a1a;
+    }
+    .pmSeg a + a { border-left: 1px solid #ddd; }
+    #newSpace .pmSeg a:hover { background: #e0e6ff; text-decoration: none; }
+    #newSpace .pmSeg a[aria-current] { background: #333; color: white; }
     .pmBtn { border: 1px solid #bbb; border-radius: 3px; }
     .pmNote { color: #888; }
     .pmPin {
