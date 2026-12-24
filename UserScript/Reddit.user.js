@@ -22,7 +22,7 @@
 // @match         https://www.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/login/*
 // @match         https://old.reddittorjg6rue252oqsxryoxengawnmo46qy4kyii5wtqnwfj4ooad.onion/*
 // @description   Colorizes posts and comments by count
-// @version       1.10
+// @version       1.11
 // @grant         GM_openInTab
 // @grant         GM_setClipboard
 // ==/UserScript==
@@ -2574,6 +2574,60 @@ const upColors = [
 // Row height slider: from very dense to tall enough to see thumbnails well
 const rowHeightKey = "redditLedgerRowHeight";
 const rowHeightRange = { min: 34, max: 124, step: 2, value: 62 };
+// Height in pixels of one line of a row's title, for the styles and for
+// working out how many lines fit
+const titleLineHeight = 17.55;
+// Icons ahead of the titles of media posts. `color` is for the icon's link,
+// so also for its count; a shape uses it too unless its class says otherwise.
+// Shapes are [SVG tag, attributes] on a grid `width` by 16, drawn 1:1.
+const mediaIcons = {
+  // A framed picture: a hill and the sun
+  image: {
+    color: "#1a66c9",
+    width: 16,
+    shapes: [
+      [
+        "rect",
+        { x: 1, y: 2, width: 14, height: 12, rx: 1.5, class: "ldgIconLine" }
+      ],
+      ["circle", { cx: 5, cy: 5.9, r: 1.4 }],
+      ["path", { d: "M2.5 12.5l3.5-3.5 2 2 3-4 2.5 3v2.5z" }]
+    ]
+  },
+  // A film reel: a disc with five holes, and the end of the film
+  video: {
+    color: "#c24e00",
+    width: 16,
+    shapes: [
+      ["path", { d: reelPath(7.5, 8, 7), "fill-rule": "evenodd" }],
+      ["path", { d: "M7.5 14.3h8", class: "ldgIconLine" }]
+    ]
+  },
+  // Both: the picture's frame stops short of a smaller reel in its corner
+  mixed: {
+    color: "#8a4a9e",
+    width: 21,
+    shapes: [
+      [
+        "path",
+        {
+          d: "M8.7 12H2.5A1.5 1.5 0 0 1 1 10.5V2.5A1.5 1.5 0 0 1 2.5 1H12.5A1.5 1.5 0 0 1 14 2.5V3.3",
+          class: "ldgIconLine ldgIconImage"
+        }
+      ],
+      ["circle", { cx: 4.7, cy: 4.6, r: 1.3, class: "ldgIconImage" }],
+      ["path", { d: "M2.5 10.5l3.3-3.7 2.9 3.2v0.5z", class: "ldgIconImage" }],
+      [
+        "path",
+        {
+          d: reelPath(15, 9.7, 5.8),
+          "fill-rule": "evenodd",
+          class: "ldgIconVideo"
+        }
+      ]
+    ]
+  }
+};
 // Sort orders for the front page, if Reddit's own sort menu isn't found
 const feedSorts = ["best", "hot", "new", "top", "rising"];
 // Sort orders for subreddit pages
@@ -3325,8 +3379,8 @@ function addLedgerRow(info) {
  * @param {!Element} post The shreddit-post element.
  * @return {!Object} The post: id, score, coms, ratio (NaN if unknown),
  *     hours (age), title, sub, author, domain, permalink, contentHref,
- *     type (as in post-type), thumb (image URL or null), flair, and tags
- *     (eg ["spoiler"]).
+ *     type (as in post-type), thumb (image URL or null), media (see
+ *     postMedia), flair, and tags (eg ["spoiler"]).
  */
 function postFromShreddit(post) {
   const attr = (key) => post.getAttribute(key) || "";
@@ -3347,6 +3401,7 @@ function postFromShreddit(post) {
     contentHref: attr("content-href"),
     type: attr("post-type"),
     thumb: postThumbnail(post),
+    media: mediaFromShreddit(post),
     flair: flair ? flair.textContent.replace(/\s+/g, " ").trim() : "",
     tags
   };
@@ -3383,6 +3438,7 @@ function postFromThing(thing) {
     contentHref,
     type: thingType(d),
     thumb: img ? img.src : null,
+    media: mediaFromThing(thing, contentHref),
     flair: flair ? flair.textContent.trim() : "",
     tags
   };
@@ -3403,6 +3459,190 @@ function thingType(d) {
   }
   if (d.crosspostRootTitle) return "crosspost";
   return "link";
+}
+
+/**
+ * Finds the media of a New layout post.
+ * @param {!Element} post The shreddit-post element.
+ * @return {?Object} The media (see postMedia).
+ */
+function mediaFromShreddit(post) {
+  const type = post.getAttribute("post-type") || "";
+  const player = post.querySelector("shreddit-player, shreddit-player-2");
+  const slides = post.querySelectorAll('gallery-carousel li[slot^="page-"]');
+  const items = [...slides].map((slide) =>
+    galleryItemKind(
+      imageSources(slide),
+      Boolean(slide.querySelector("shreddit-player, shreddit-player-2, video"))
+    )
+  );
+  noteEmptyGallery(type, items, post.id);
+  return postMedia({
+    type,
+    href: post.getAttribute("content-href") || "",
+    items,
+    playerUrl: (player && playerVideoUrl(player)) || "",
+    hasPlayer: Boolean(player)
+  });
+}
+
+/**
+ * Finds the media of an Old layout post. A gallery's items are in the HTML
+ * that Reddit keeps, as text, for the post's expand button.
+ * @param {!HTMLDivElement} thing The post's div.thing.
+ * @param {string} href The post's link, as a full URL.
+ * @return {?Object} The media (see postMedia).
+ */
+function mediaFromThing(thing, href) {
+  const type = thingType(thing.dataset);
+  let items = [];
+  if (type === "gallery" || type === "crosspost") {
+    const expando = thing.querySelector(".expando[data-cachedhtml]");
+    const html = expando ? expando.dataset.cachedhtml : "";
+    // A parsed document is inert: its images aren't loaded
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    items = [...doc.querySelectorAll(".gallery-tile")].map((tile) =>
+      galleryItemKind(imageSources(tile), Boolean(tile.querySelector("video")))
+    );
+  }
+  noteEmptyGallery(type, items, thing.dataset.fullname);
+  return postMedia({ type, href, items, playerUrl: "", hasPlayer: false });
+}
+
+/**
+ * Lists the addresses of the images in an element, including those Reddit
+ * hasn't loaded yet.
+ * @param {!Element} el The element.
+ * @return {!Array<string>} The image URLs.
+ */
+function imageSources(el) {
+  return [...el.querySelectorAll("img")]
+    .flatMap((img) => [
+      img.getAttribute("src"),
+      img.getAttribute("data-lazy-src")
+    ])
+    .filter(Boolean);
+}
+
+/**
+ * Logs a gallery whose items weren't found, as Reddit may have changed its
+ * page.
+ * @param {string} type The post's type.
+ * @param {!Array<string>} items The items found.
+ * @param {string} id The post's id.
+ */
+function noteEmptyGallery(type, items, id) {
+  if (type !== "gallery" || items.length > 0) return;
+  logX(`[x] Reddit Comments - No gallery items found in ${id}`);
+}
+
+/**
+ * Works out what media a post consists of, if any: Reddit's own images,
+ * videos and galleries, or a link to Imgur. Other posts, including text
+ * posts with media in the text, have none.
+ * @param {!Object} post What is known of the post: type (as in post-type),
+ *     href (its link), items (kinds of its gallery items, see
+ *     galleryItemKind), playerUrl (its player's video URL, or "") and
+ *     hasPlayer (whether it has a video player).
+ * @return {?Object} The number of images and videos (GIFs are videos), and
+ *     the url to open; null if the post isn't media. A gallery whose items
+ *     are unknown counts as one image.
+ */
+function postMedia({ type, href, items, playerUrl, hasPlayer }) {
+  const host = urlHost(href);
+  if (/(^|\.)imgur\.com$/.test(host)) {
+    return oneMedia(imgurKind(href, hasPlayer), cleanUrl(href));
+  }
+  if (type === "text" || type === "multi_media") return null;
+  if (type === "gallery" || items.length > 0) {
+    const videos = items.filter((kind) => kind === "video").length;
+    const images = items.length ? items.length - videos : 1;
+    return { images, videos, url: galleryUrl(href) };
+  }
+  if (host === "i.redd.it") {
+    const isGif = type === "gif" || urlExtension(href) === "gif";
+    return oneMedia(isGif ? "video" : "image", href);
+  }
+  if (host === "v.redd.it" || type === "video") {
+    // The player may only have a streaming playlist, which can't be opened
+    if (urlExtension(playerUrl) === "mp4") return oneMedia("video", playerUrl);
+    if (host === "v.redd.it") return oneMedia("video", href);
+  }
+  return null;
+}
+
+/**
+ * Describes a post with a single image or video.
+ * @param {string} kind "image" or "video".
+ * @param {string} url The link to open.
+ * @return {!Object} The media (see postMedia).
+ */
+function oneMedia(kind, url) {
+  const videos = kind === "video" ? 1 : 0;
+  return { images: 1 - videos, videos, url };
+}
+
+/**
+ * Whether a gallery item is an image or a video. GIFs count as videos.
+ * @param {!Array<string>} srcs The URLs of the item's images.
+ * @param {boolean} hasPlayer Whether the item holds a video player.
+ * @return {string} "image" or "video".
+ */
+function galleryItemKind(srcs, hasPlayer) {
+  const isGif = srcs.some((src) => urlExtension(src) === "gif");
+  return hasPlayer || isGif ? "video" : "image";
+}
+
+/**
+ * Whether an Imgur link is an image or a video. Links without a file
+ * extension (albums, Imgur pages) go by whether Reddit shows a player.
+ * @param {string} href The link.
+ * @param {boolean} hasPlayer Whether the post has a video player.
+ * @return {string} "image" or "video".
+ */
+function imgurKind(href, hasPlayer) {
+  const ext = urlExtension(href);
+  if (/^(gif|gifv|mp4|webm)$/.test(ext)) return "video";
+  return !ext && hasPlayer ? "video" : "image";
+}
+
+/**
+ * The page showing only a gallery. A crosspost may link to the original
+ * post's comments instead, which hold the same id.
+ * @param {string} href The post's link.
+ * @return {string} The gallery's URL.
+ */
+function galleryUrl(href) {
+  const [, id] = href.match(/\/comments\/(\w+)/) || [];
+  return id ? `https://www.reddit.com/gallery/${id}` : href;
+}
+
+/**
+ * The host name of a URL.
+ * @param {string} href The URL.
+ * @return {string} The host, or "" if the URL is incomplete or unreadable.
+ */
+function urlHost(href) {
+  try {
+    return new URL(href).hostname;
+  } catch (e) {
+    return "";
+  }
+}
+
+/**
+ * The file extension in a URL's path.
+ * @param {string} href The URL.
+ * @return {string} The extension in lower case without its dot, or "" if
+ *     there is none or the URL is unreadable.
+ */
+function urlExtension(href) {
+  try {
+    const [, ext] = new URL(href).pathname.match(/\.(\w+)$/) || [];
+    return (ext || "").toLowerCase();
+  } catch (e) {
+    return "";
+  }
 }
 
 /**
@@ -3489,6 +3729,7 @@ function buildLedgerRow(info) {
     ext.title = domain;
     titleCell.appendChild(ext);
   }
+  if (info.media) titleCell.appendChild(buildMediaTag(info.media));
   const titleLink = makeLink(comUrl, title);
   titleLink.className = "ldgTitleLink";
   titleLink.title = title;
@@ -3512,6 +3753,92 @@ function buildLedgerRow(info) {
   authLink.className = "ldgAuth";
   row.appendChild(ledgerCell(authLink, null));
   return row;
+}
+
+/**
+ * Builds the link to a post's media that goes ahead of its title: an icon
+ * for images, videos or both, then the count if there are several.
+ * @param {!Object} media The post's media (see postMedia).
+ * @return {!HTMLAnchorElement} The link.
+ */
+function buildMediaTag(media) {
+  const { images, videos, url } = media;
+  const kind = mediaKind(media);
+  const link = makeLink(url, "");
+  link.className = `ldgMedia ldgMedia-${kind}`;
+  link.title = mediaLabel(media);
+  link.setAttribute("aria-label", link.title);
+  link.appendChild(mediaSvg(mediaIcons[kind]));
+  if (images + videos > 1) link.append(`x${images + videos}`);
+  return link;
+}
+
+/**
+ * Which icon a post's media get.
+ * @param {!Object} media The media (see postMedia).
+ * @return {string} A key of mediaIcons.
+ */
+function mediaKind({ images, videos }) {
+  if (images > 0 && videos > 0) return "mixed";
+  return videos > 0 ? "video" : "image";
+}
+
+/**
+ * Describes a post's media in words, eg "Gallery: 2 images, 1 video".
+ * @param {!Object} media The media (see postMedia).
+ * @return {string} The description.
+ */
+function mediaLabel({ images, videos }) {
+  if (images + videos === 1) return videos ? "Video" : "Image";
+  const parts = [];
+  if (images) parts.push(`${images} image${images > 1 ? "s" : ""}`);
+  if (videos) parts.push(`${videos} video${videos > 1 ? "s" : ""}`);
+  return "Gallery: " + parts.join(", ");
+}
+
+/**
+ * Draws a media icon.
+ * @param {!Object} icon A value of mediaIcons.
+ * @return {!SVGElement} The drawing.
+ */
+function mediaSvg({ width, shapes }) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} 16`);
+  svg.setAttribute("width", width);
+  svg.setAttribute("height", 16);
+  // The link's label names it
+  svg.setAttribute("aria-hidden", "true");
+  for (const [tag, attrs] of shapes) {
+    const part = document.createElementNS(ns, tag);
+    for (const key of Object.keys(attrs)) part.setAttribute(key, attrs[key]);
+    svg.appendChild(part);
+  }
+  return svg;
+}
+
+/**
+ * The outline of a film reel: a disc with five holes around its middle, to
+ * be filled with the "evenodd" rule.
+ * @param {number} cx The center's x.
+ * @param {number} cy The center's y.
+ * @param {number} r The disc's radius.
+ * @return {string} The path's `d` attribute.
+ */
+function reelPath(cx, cy, r) {
+  const circle = (x, y, size) => {
+    const [left, top, radius] = [x - size, y, size].map((n) => n.toFixed(2));
+    const width = (2 * size).toFixed(2);
+    const arc = `a${radius} ${radius} 0 1 0`;
+    return `M${left} ${top}${arc} ${width} 0${arc} -${width} 0z`;
+  };
+  let path = circle(cx, cy, r);
+  for (let i = 0; i < 5; i++) {
+    const angle = ((i * 72 - 90) * Math.PI) / 180;
+    const [dx, dy] = [Math.cos(angle), Math.sin(angle)];
+    path += circle(cx + dx * r * 0.58, cy + dy * r * 0.58, r * 0.22);
+  }
+  return path;
 }
 
 /**
@@ -3846,11 +4173,22 @@ function savedRowHeight() {
 }
 
 /**
- * Sets the row (and thumbnail) height, and saves it.
+ * Works out how many whole title lines fit in a row.
+ * @param {number} px The row height in pixels, with its 1px bottom border.
+ * @return {number} The number of lines, at least 1.
+ */
+function titleLines(px) {
+  return Math.max(1, Math.floor((px - 1) / titleLineHeight));
+}
+
+/**
+ * Sets the row (and thumbnail) height and the number of lines a title may
+ * use, and saves the height.
  * @param {number} px The height in pixels.
  */
 function setRowHeight(px) {
   ledger.root.style.setProperty("--ldgRowH", px + "px");
+  ledger.root.style.setProperty("--ldgTitleLines", titleLines(px));
   document.getElementById("ldgHeight").title = `Row height ${px}px`;
   try {
     localStorage.setItem(rowHeightKey, String(px));
@@ -3875,6 +4213,7 @@ function setLedgerStyles(hidden) {
 
     #ldgRoot {
         --ldgRowH: 62px;
+        --ldgTitleLines: 3;
         --ldgThumbW: calc(var(--ldgRowH) * 1.35);
         --ldgCols: ${ledgerColumns.map((col) => col.width).join(" ")};
         position: relative; z-index: 3;
@@ -3980,7 +4319,14 @@ function setLedgerStyles(hidden) {
         text-transform: uppercase; letter-spacing: 0.03em;
     }
     .ldgTitle { gap: 6px; }
-    .ldgTitleLink { overflow: hidden; text-overflow: ellipsis; }
+    /* As many whole lines as the row has room for (see setRowHeight) */
+    .ldgTitleLink {
+        display: -webkit-box; -webkit-box-orient: vertical;
+        -webkit-line-clamp: var(--ldgTitleLines);
+        min-width: 0; overflow: hidden;
+        line-height: ${titleLineHeight}px;
+        white-space: normal; overflow-wrap: anywhere;
+    }
     /* Outside site: a small button ahead of the title; long names crop */
     .ldgExt {
         flex: none; max-width: 120px; overflow: hidden;
@@ -3990,7 +4336,27 @@ function setLedgerStyles(hidden) {
         background: #f7f8fa; color: #444;
     }
     #ldgRoot .ldgExt:hover { text-decoration: none; border-color: #888; }
+    /* Media icon and count (see mediaIcons) */
+    #ldgRoot .ldgMedia {
+        flex: none; display: inline-flex; align-items: center; gap: 2px;
+        white-space: nowrap; font-size: 12px; font-weight: 600;
+        line-height: 16px;
+    }
+    ${Object.keys(mediaIcons)
+      .map(
+        (kind) =>
+          `#ldgRoot .ldgMedia-${kind} { color: ${mediaIcons[kind].color}; }`
+      )
+      .join("\n    ")}
+    .ldgMedia svg { display: block; flex: none; }
+    .ldgMedia .ldgIconImage { color: ${mediaIcons.image.color}; }
+    .ldgMedia .ldgIconVideo { color: ${mediaIcons.video.color}; }
+    .ldgMedia svg > * { fill: currentColor; }
+    .ldgMedia svg > .ldgIconLine {
+        fill: none; stroke: currentColor; stroke-width: 1.5;
+    }
     .ldgTag {
+        flex: none; white-space: nowrap;
         font-size: 10px; font-weight: bold; padding: 0 4px; line-height: 15px;
         border-radius: 3px; background: #444; color: white;
     }
@@ -4003,7 +4369,8 @@ function setLedgerStyles(hidden) {
     #ldgRoot .ldgAuth { color: #888; font-size: 11px; }
     .ldgFlair {
         flex: none; max-width: 140px; overflow: hidden;
-        text-overflow: ellipsis; font-size: 10px; line-height: 15px;
+        text-overflow: ellipsis; white-space: nowrap;
+        font-size: 10px; line-height: 15px;
         padding: 0 5px; border: 1px solid #ccc; border-radius: 3px;
         color: #666;
     }
